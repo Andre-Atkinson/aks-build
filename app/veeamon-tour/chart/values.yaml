@@ -29,7 +29,9 @@ mariadb:
   enabled: true
   image:
     repository: mariadb
-    tag: "11"
+    # A specific LTS series (supported to 2028), not "11" - a floating tag
+    # could pull a different minor on the restore side than the backup side.
+    tag: "11.8"
   auth:
     database: "veeamon_tour"
     username: "veeamon"
