@@ -29,6 +29,7 @@ credentials are stored in this repo.
 - [Optional: one demo hostname](#optional-one-demo-hostname)
 - [Cost](#cost)
 - [Lifecycle](#lifecycle)
+- [CI and the app image](#ci-and-the-app-image)
 - [Version pins and the HashiCorp incident](#version-pins-and-the-hashicorp-incident)
 - [Design notes](#design-notes)
 
@@ -42,8 +43,8 @@ credentials are stored in this repo.
 - `aws` CLI v2, configured (`aws configure` or SSO) — also required at
   runtime by the EKS kubeconfig's exec plugin
 - Python 3.11+
-- Docker with `buildx`, and a container registry you can push to (Docker
-  Hub, ACR, ECR, GHCR) for the demo app's image
+- Optional: Docker with `buildx`, only to build the demo app's image yourself
+  instead of using the one [CI publishes](#ci-and-the-app-image)
 - Optional: a Cloudflare account with a zone, for the
   [demo hostname](#optional-one-demo-hostname)
 
@@ -65,24 +66,22 @@ automatically by every `orchestrator/*.py` script. See
 
 ## Quick start
 
-```bash
-# 1. Build and push the demo app image. --platform matters even on Apple
-#    Silicon: AKS/EKS nodes are x86_64, and a plain `docker build` here
-#    produces an arm64 image that fails with "exec format error" on the
-#    cluster.
-docker buildx build --platform linux/amd64 -t <registry>/veeamon-tour:latest \
-  --push app/veeamon-tour/frontend
+First set `VEEAMON_IMAGE` in `.env` to the demo app's image. CI publishes
+one for every change to the app on `main` (see
+[CI and the app image](#ci-and-the-app-image)):
+`ghcr.io/andre-atkinson/veeamon-tour:sha-<commit>`. Then:
 
-# 2. Provision both clusters, install K10, deploy the app, back it up on AKS
+```bash
+# 1. Provision both clusters, install K10, deploy the app, back it up on AKS
 #    and import it into EKS. Every step is idempotent - safe to re-run.
 python orchestrator/create.py
 
-# 3. Record the demo: this captures the baseline count, breaks AKS, tells you
+# 2. Record the demo: this captures the baseline count, breaks AKS, tells you
 #    which restore point to use, then polls EKS until the app is back - you
 #    click Restore in the EKS K10 dashboard yourself, on camera.
 python orchestrator/failover_demo.py            # or --mode corrupt
 
-# 4. Tear everything down right after recording.
+# 3. Tear everything down right after recording.
 python orchestrator/destroy.py
 ```
 
@@ -95,6 +94,7 @@ only to override them.
 ## Repository layout
 
 ```
+.github/workflows/   CI: checks.yml (Terraform/Helm/Python checks), image.yml (builds + publishes the app image)
 infra/azure/         Terraform: AKS cluster + Azure Storage account/container
 infra/aws/           Terraform: VPC + EKS cluster + EBS CSI and snapshot-controller add-ons
 k8s/                 Applied inside the clusters (not Terraform):
@@ -120,7 +120,7 @@ Everything in `.env` (copy from `.env.example`):
 |---|---|---|
 | `AZURE_SUBSCRIPTION_ID` | Yes | Default for `create.py`/`destroy.py --subscription-id` |
 | `AWS_REGION` | Yes | Default for `--aws-region` (default `ap-southeast-2`) |
-| `VEEAMON_IMAGE` | Yes | Registry path for the image built in step 1 |
+| `VEEAMON_IMAGE` | Yes | The demo app's image, e.g. `ghcr.io/andre-atkinson/veeamon-tour:sha-<commit>` from [CI](#ci-and-the-app-image) |
 | `K10_EULA_COMPANY` / `K10_EULA_EMAIL` | Yes | Accepting Kasten's EULA — the K10 chart won't install without them. Kept out of git on purpose. |
 | `EXPOSE_K10_DASHBOARD` | No | `true` puts a real LoadBalancer in front of each K10 dashboard instead of `kubectl port-forward`. Defaults `false` — see [Design notes](#design-notes). |
 | `MARIADB_ROOT_PASSWORD` / `MARIADB_APP_PASSWORD` | No | Leave blank to auto-generate (stored only in the in-cluster `veeamon-tour-mariadb` Secret, never written to disk) |
@@ -256,6 +256,57 @@ safe to run again regardless, since every step is idempotent (Terraform
 no-ops on unchanged infra, Helm upgrades in place, K10 policies are patched
 in place with K10's generated pairing values preserved).
 
+## CI and the app image
+
+Two GitHub Actions workflows. Neither needs cloud credentials or creates
+anything billable.
+
+- **Checks** (`.github/workflows/checks.yml`) runs on every pull request and
+  push to `main`:
+  - `terraform fmt` and `terraform validate` for both roots, plus a check
+    that `terraform init` changed nothing in the committed lock files apart
+    from adding Linux hashes.
+  - `helm lint` on the app chart, and a render of K10 at the version pinned
+    in `orchestrator/cluster.py` with `k8s/kasten-values.yaml`, so a chart
+    bump that rejects these values fails in CI rather than mid-demo.
+  - The orchestrator's requirements installing on Python 3.14, every script
+    compiling and parsing its arguments, and the `k8s/` manifests parsing.
+- **App image** (`.github/workflows/image.yml`) runs when
+  `app/veeamon-tour/frontend/` changes. It builds the image for x86_64, the
+  architecture AKS and EKS nodes run. On `main` it also publishes it to
+  GitHub's container registry as
+  `ghcr.io/andre-atkinson/veeamon-tour:sha-<commit>` and `:latest`; the run's
+  summary page shows the exact `VEEAMON_IMAGE` line to use. Pull requests
+  only build it. Use a `sha-` tag rather than `:latest`, so a rebuild between
+  backup and restore can't change what's running.
+
+**One manual step:** new GitHub packages start private. After the first
+publish, open the package from the repo's **Packages** section and use
+**Package settings → Change visibility → Public**, so the clusters can pull
+it without a registry login. A fork publishes under its own owner
+(`ghcr.io/<owner>/veeamon-tour`).
+
+**Building it yourself** (a fork without Actions, or testing a change before
+pushing): `--platform` matters even on Apple Silicon, where a plain
+`docker build` produces an arm64 image that fails on the cluster with
+`exec format error`.
+
+```bash
+docker buildx build --platform linux/amd64 -t <registry>/veeamon-tour:<tag> \
+  --push app/veeamon-tour/frontend
+```
+
+**Supply chain.** The workflows follow the same caution as the
+[version pins](#version-pins-and-the-hashicorp-incident):
+- Terraform is downloaded at the pinned 1.15.5 and checked against a SHA256
+  from HashiCorp's signed, pre-breach checksum file, rather than installed by
+  an action.
+- The two actions used, `actions/checkout` and `actions/setup-python`, are
+  pinned to commits, not tags that can be moved.
+- The image is built and pushed with plain `docker` commands, so no
+  third-party action runs alongside the token that can publish packages, and
+  only the push step gets that token.
+
 ## Version pins and the HashiCorp incident
 
 On 5 December 2026 HashiCorp's CI systems were breached
@@ -317,10 +368,11 @@ Decisions and bugs worth knowing about if you're modifying this repo:
   chart dependency — Bitnami prunes old image tags on a schedule outside
   this repo's control, which broke an earlier build. It's pinned to the
   `11.8` LTS series so backup and restore sides can't pull different minors.
-- **Image pull policy is `Always`**, not `IfNotPresent` — this project
-  rebuilds and pushes the same `:latest` tag repeatedly with no immutable
-  digest, and a node that already cached an older `:latest` never re-pulled
-  after a newer image was pushed (in one case, the wrong architecture).
+- **Image pull policy is `Always`**, not `IfNotPresent` — this project used
+  to rebuild and push the same `:latest` tag repeatedly, and a node that
+  already cached an older `:latest` never re-pulled after a newer image was
+  pushed (in one case, the wrong architecture). CI's `sha-` tags avoid that,
+  but `Always` stays as a guard for anyone still using `:latest`.
 - **Version pins age out.** Kasten moves roughly monthly; before bumping
   `K10_CHART_VERSION`, check its
   [Kubernetes support matrix](https://docs.kasten.io/latest/operating/support.html)

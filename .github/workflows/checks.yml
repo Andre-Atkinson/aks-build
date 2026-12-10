@@ -1,0 +1,137 @@
+# Checks that need no cloud credentials and create nothing billable: Terraform
+# formatting and validation, the Helm charts rendering, and the Python scripts
+# installing and parsing their arguments.
+#
+# Supply chain: Terraform is downloaded at a pinned version and checked against
+# a pinned SHA256 instead of being installed by an action, and every action is
+# pinned to a commit rather than a movable tag. See "Version pins and the
+# HashiCorp incident" in the README.
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  terraform:
+    runs-on: ubuntu-24.04
+    env:
+      TF_IN_AUTOMATION: "1"
+      # The same version as the local CLI, released before HCSEC-2026-64. The
+      # checksum is from HashiCorp's GPG-signed terraform_1.15.5_SHA256SUMS
+      # (signed 27 May 2026) and matches copies other projects publish.
+      TF_VERSION: 1.15.5
+      TF_SHA256: 702b2136af6728c8ff037f843dd2dbce2b7ad88786b7381d1d72aefa250f601c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Terraform (checksum-verified)
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/terraform.zip" \
+            "https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip"
+          echo "${TF_SHA256}  $RUNNER_TEMP/terraform.zip" | sha256sum --check --strict
+          unzip -q "$RUNNER_TEMP/terraform.zip" terraform -d "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: terraform fmt
+        run: terraform fmt -check -diff -recursive infra
+
+      - name: terraform init and validate
+        # Plain init, the same way the orchestrator runs it: init refuses any
+        # provider whose download doesn't match the committed lock file.
+        run: |
+          for dir in infra/azure infra/aws; do
+            echo "::group::$dir"
+            terraform -chdir="$dir" init -backend=false -input=false
+            terraform -chdir="$dir" validate
+            echo "::endgroup::"
+          done
+
+      - name: Lock files only gained this platform's hashes
+        # init adds an h1: hash for linux_amd64 next to the committed ones. Any
+        # other change (a version, a constraint, a zh: checksum) means the
+        # configuration no longer matches the committed lock files.
+        run: |
+          unexpected=$(git diff -U0 -- 'infra/*/.terraform.lock.hcl' \
+            | grep -E '^[-+]' | grep -vE '^(\+\+\+|---) ' | grep -vE '^\+[[:space:]]+"h1:' || true)
+          if [ -n "$unexpected" ]; then
+            echo "::error::terraform init changed the committed lock files beyond adding h1: hashes"
+            echo "$unexpected"
+            exit 1
+          fi
+
+  helm:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint and render the demo app chart
+        run: |
+          helm lint app/veeamon-tour/chart --set image.repository=example/veeamon-tour
+          helm template veeamon-tour app/veeamon-tour/chart --namespace veeamon-tour \
+            --set image.repository=example/veeamon-tour > /dev/null
+
+      - name: Render Kasten K10 with k8s/kasten-values.yaml
+        # At the chart version pinned in orchestrator/cluster.py, so a version
+        # bump that no longer accepts these values fails here, not mid-demo.
+        run: |
+          version=$(sed -nE 's/^K10_CHART_VERSION = "([^"]+)"$/\1/p' orchestrator/cluster.py)
+          if [ -z "$version" ]; then
+            echo "::error::K10_CHART_VERSION not found in orchestrator/cluster.py"
+            exit 1
+          fi
+          helm template k10 k10 --repo https://charts.kasten.io/ --version "$version" \
+            --namespace kasten-io --values k8s/kasten-values.yaml \
+            --set-json 'eula.company="CI"' --set-json 'eula.email="ci@example.com"' \
+            --set-json externalGateway.create=true > /dev/null
+          echo "K10 $version renders with k8s/kasten-values.yaml"
+
+  python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install the orchestrator's requirements
+        run: python -m pip install -r orchestrator/requirements.txt
+
+      - name: Compile
+        run: python -m compileall -q orchestrator app/veeamon-tour/frontend
+
+      - name: Scripts import and parse their arguments
+        working-directory: orchestrator
+        run: |
+          for script in create destroy failover_demo dashboard_tokens; do
+            python "$script.py" --help > /dev/null
+            echo "$script.py ok"
+          done
+
+      - name: Kubernetes manifests parse
+        run: |
+          python - <<'EOF'
+          import glob
+          import yaml
+
+          for path in sorted(glob.glob("k8s/**/*.yaml", recursive=True)):
+              with open(path) as f:
+                  list(yaml.safe_load_all(f))
+              print("ok", path)
+          EOF
