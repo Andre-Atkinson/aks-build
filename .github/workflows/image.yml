@@ -1,0 +1,67 @@
+# Builds the VeeamON Tour frontend image for x86_64 (what AKS and EKS nodes
+# run). Pull requests only build it, to check the Dockerfile. Pushes to main
+# also publish it to GitHub's container registry as
+#   ghcr.io/<owner>/veeamon-tour:sha-<7-character commit>  and  :latest
+# Point VEEAMON_IMAGE in .env at a sha- tag so the backup and restore sides run
+# exactly the same image.
+#
+# Plain docker commands instead of the docker/* actions: one less set of
+# third-party code running next to a token that can publish packages.
+name: App image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - app/veeamon-tour/frontend/**
+      - .github/workflows/image.yml
+  pull_request:
+    paths:
+      - app/veeamon-tour/frontend/**
+      - .github/workflows/image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/veeamon-tour"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          docker build --platform linux/amd64 \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --tag "$image:sha-${GITHUB_SHA::7}" --tag "$image:latest" \
+            app/veeamon-tour/frontend
+
+      - name: Push to ghcr.io
+        # Only from main. The token is only given to this step, so nothing the
+        # Dockerfile runs during the build can see it.
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push --all-tags "$IMAGE"
+          {
+            echo "### Published"
+            echo "Set this in \`.env\`:"
+            echo '```'
+            echo "VEEAMON_IMAGE=$IMAGE:sha-${GITHUB_SHA::7}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
