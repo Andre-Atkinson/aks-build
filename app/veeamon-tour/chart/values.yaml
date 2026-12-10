@@ -20,11 +20,15 @@ service:
   type: LoadBalancer
   port: 80
   targetPort: 8080
+  # Empty = open to everyone, so an audience can use the app. create.py sets
+  # this from APP_ALLOWED_CIDRS in .env. K10 restores it with the Service, so
+  # the EKS copy gets the same list.
+  loadBalancerSourceRanges: []
 
 # auth.rootPassword / auth.password are intentionally left blank - the
 # templates auto-generate random passwords (persisted in the <release>-mariadb
-# Secret across upgrades) when unset. Override with --set if you want fixed
-# values, e.g. from $MARIADB_ROOT_PASSWORD / $MARIADB_APP_PASSWORD.
+# Secret across upgrades) when unset. create.py passes $MARIADB_ROOT_PASSWORD /
+# $MARIADB_APP_PASSWORD on stdin (--values -) if you set fixed ones.
 mariadb:
   enabled: true
   image:

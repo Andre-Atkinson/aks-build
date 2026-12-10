@@ -42,8 +42,11 @@ def _core(kubeconfig: str) -> k8s_client.CoreV1Api:
     return k8s_client.CoreV1Api(k8s_config.new_client_from_config(config_file=kubeconfig))
 
 
-def helm(*args: str, kubeconfig: str) -> None:
-    subprocess.run(["helm", *args], check=True, env=_env(kubeconfig))
+def helm(*args: str, kubeconfig: str, stdin: str | None = None) -> None:
+    """Run helm. Pass secrets as a values document on `stdin` (with
+    "--values", "-") rather than --set: command-line arguments are visible
+    to every process on the machine via `ps`."""
+    subprocess.run(["helm", *args], check=True, env=_env(kubeconfig), input=stdin, text=True)
 
 
 def apply_manifests(kubeconfig: str, cluster: str) -> None:
@@ -62,13 +65,26 @@ def apply_manifests(kubeconfig: str, cluster: str) -> None:
     )
 
 
-def install_k10(kubeconfig: str, *, expose_dashboard: bool, eula_company: str, eula_email: str) -> None:
+# The standard Service annotation for source ranges. Superseded by
+# spec.loadBalancerSourceRanges, but it's the only way to get the range onto
+# gateway-ext from K10's chart (externalGateway.annotations), so the load
+# balancer is never created open to the internet. restrict_dashboard() then
+# sets the spec field too.
+SOURCE_RANGES_ANNOTATION = "service.beta.kubernetes.io/load-balancer-source-ranges"
+
+
+def install_k10(
+    kubeconfig: str, *, expose_dashboard: bool, allowed_cidrs: list[str], eula_company: str, eula_email: str
+) -> None:
     """Install or upgrade Kasten K10 with the shared k8s/kasten-values.yaml.
 
     eula.company/eula.email go on the command line (from .env), not in the
     values file, so nobody's details end up in git - the chart refuses to
     render without them once eula.accept is true. --set-json, not --set, so a
     comma in a company name can't split the value.
+
+    With expose_dashboard, the gateway-ext LoadBalancer only admits
+    allowed_cidrs: it serves the dashboard over plain HTTP.
     """
     helm(
         "upgrade", "--install", "k10", "k10",
@@ -76,10 +92,23 @@ def install_k10(kubeconfig: str, *, expose_dashboard: bool, eula_company: str, e
         "--namespace", K10_NAMESPACE, "--create-namespace",
         "--values", str(K8S_DIR / "kasten-values.yaml"),
         "--set-json", f"externalGateway.create={json.dumps(expose_dashboard)}",
+        "--set-json", f"externalGateway.annotations={json.dumps({SOURCE_RANGES_ANNOTATION: ','.join(allowed_cidrs)})}",
         "--set-json", f"eula.company={json.dumps(eula_company)}",
         "--set-json", f"eula.email={json.dumps(eula_email)}",
         "--wait", "--timeout", "20m",
         kubeconfig=kubeconfig,
+    )
+    if expose_dashboard:
+        restrict_dashboard(kubeconfig, allowed_cidrs)
+
+
+def restrict_dashboard(kubeconfig: str, allowed_cidrs: list[str]) -> None:
+    """Set spec.loadBalancerSourceRanges on gateway-ext - the field every
+    cloud's load balancer controller is documented to honour. K10's chart
+    doesn't expose it, so it's patched in after each install; helm upgrades
+    leave fields the chart doesn't set alone."""
+    _core(kubeconfig).patch_namespaced_service(
+        "gateway-ext", K10_NAMESPACE, {"spec": {"loadBalancerSourceRanges": allowed_cidrs}}
     )
 
 

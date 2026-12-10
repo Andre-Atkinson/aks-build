@@ -49,9 +49,17 @@ def _call(method: str, path: str, **kwargs) -> dict:
     return body
 
 
-def _existing_records() -> list[dict]:
+def _existing_records() -> tuple[list[dict], list[dict]]:
+    """Address records on DEMO_HOSTNAME, split into (ours, not ours). Ours are
+    the ones carrying COMMENT, which every record point_at() creates has."""
     records = _call("GET", "/dns_records", params={"name": hostname(), "per_page": 100})["result"]
-    return [r for r in records if r["type"] in _ADDRESS_TYPES]
+    records = [r for r in records if r["type"] in _ADDRESS_TYPES]
+    ours = [r for r in records if r.get("comment") == COMMENT]
+    return ours, [r for r in records if r.get("comment") != COMMENT]
+
+
+def _describe(records: list[dict]) -> str:
+    return ", ".join(f"{r['type']} {r['content']}" for r in records)
 
 
 def _record_type(target: str) -> str:
@@ -77,13 +85,24 @@ def point_at(target: str) -> None:
         "ttl": 1 if proxied else 60,  # 1 = automatic, required when proxied
         "comment": COMMENT,
     }
-    existing = _existing_records()
+    existing, foreign = _existing_records()
+    # Never replace a record this demo didn't create: a typo in DEMO_HOSTNAME
+    # would otherwise repoint a real site at the demo, and destroy.py would
+    # then delete it.
+    if foreign:
+        raise RuntimeError(
+            f"{hostname()} already has DNS records this demo didn't create ({_describe(foreign)}). "
+            "Check DEMO_HOSTNAME, or delete those records in Cloudflare if they really are spare."
+        )
     if len(existing) == 1 and all(existing[0].get(k) == record[k] for k in ("type", "content", "proxied")):
         return
     _call("POST", "/dns_records/batch", json={"deletes": [{"id": r["id"]} for r in existing], "posts": [record]})
 
 
 def delete() -> None:
-    existing = _existing_records()
+    """Remove the demo's own record(s); anything else on the name stays."""
+    existing, foreign = _existing_records()
     if existing:
         _call("POST", "/dns_records/batch", json={"deletes": [{"id": r["id"]} for r in existing]})
+    if foreign:
+        print(f"    left alone - not created by this demo: {_describe(foreign)}")

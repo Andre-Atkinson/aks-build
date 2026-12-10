@@ -14,10 +14,24 @@ spec:
       labels:
         app: {{ include "veeamon-tour.fullname" . }}
     spec:
+      # runAsUser matches the image's USER (frontend/Dockerfile), and is set
+      # here too so an older image built before that line still runs as
+      # non-root rather than failing runAsNonRoot.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: frontend
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           ports:
             - containerPort: 8080
           env:
@@ -50,3 +64,13 @@ spec:
               port: 8080
             initialDelaySeconds: 60
             periodSeconds: 15
+          volumeMounts:
+            # gunicorn's worker heartbeat files - the only thing the app
+            # writes, since the root filesystem is read-only.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi

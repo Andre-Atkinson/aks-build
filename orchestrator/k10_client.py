@@ -106,7 +106,7 @@ class K10Client:
         self,
         name: str = DASHBOARD_SERVICE_ACCOUNT,
         namespace: str = NAMESPACE,
-        duration_seconds: int = 24 * 60 * 60,
+        duration_seconds: int = 4 * 60 * 60,
     ) -> str:
         """Mint a fresh bearer token for the dashboard ServiceAccount (the
         TokenRequest API - equivalent of `kubectl create token`). Tokens are

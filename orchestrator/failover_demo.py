@@ -15,7 +15,6 @@ to override them.
 """
 
 import argparse
-import base64
 import sys
 import time
 from pathlib import Path
@@ -51,16 +50,20 @@ def simulate_outage(kubeconfig_path: str):
 def simulate_corruption(kubeconfig_path: str, release_name: str = "veeamon-tour"):
     """Drop the app database instead of destroying the whole namespace.
 
-    Reads the root password from the <release>-mariadb Secret the chart's
-    templates/mariadb-secret.yaml auto-generates - nothing is hardcoded here.
+    The root password never leaves the pod: the container already has it as
+    MARIADB_ROOT_PASSWORD (from the chart's auto-generated Secret), and the
+    shell inside the pod expands it. Putting it in the exec command itself
+    would send it in the request URL, which the API server can log.
+    MYSQL_PWD rather than -p keeps it out of the client's own arguments too.
     """
     print("==> Dropping the MariaDB database on AKS (simulated data corruption)")
     kube_config.load_kube_config(config_file=kubeconfig_path)
     api = client.CoreV1Api()
-    secret = api.read_namespaced_secret(f"{release_name}-mariadb", APP_NAMESPACE)
-    root_password = base64.b64decode(secret.data["mariadb-root-password"]).decode()
     pod_name = f"{release_name}-mariadb-0"
-    exec_command = ["mariadb", "-uroot", f"-p{root_password}", "-e", "DROP DATABASE veeamon_tour;"]
+    exec_command = [
+        "sh", "-c",
+        'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" exec mariadb -uroot -e "DROP DATABASE veeamon_tour;"',
+    ]
     stream.stream(
         api.connect_get_namespaced_pod_exec,
         pod_name,

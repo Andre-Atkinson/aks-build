@@ -1,10 +1,13 @@
 # Helm values for Kasten K10, shared by both clusters. The chart version is
-# pinned in orchestrator/cluster.py (K10_CHART_VERSION). create.py adds three
+# pinned in orchestrator/cluster.py (K10_CHART_VERSION). create.py adds four
 # more values on the command line:
 #   eula.company / eula.email  - from K10_EULA_COMPANY / K10_EULA_EMAIL in .env
 #                                (the chart refuses to render without them once
 #                                eula.accept is true; kept out of git on purpose)
 #   externalGateway.create     - from --expose-dashboard / EXPOSE_K10_DASHBOARD
+#   externalGateway.annotations - a source-ranges annotation limiting that
+#                                LoadBalancer to ADMIN_CIDRS (see
+#                                cluster.install_k10)
 
 eula:
   accept: true

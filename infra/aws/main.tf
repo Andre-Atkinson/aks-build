@@ -113,7 +113,10 @@ module "eks" {
   vpc_id     = module.vpc.vpc_id
   subnet_ids = module.vpc.private_subnets
 
-  endpoint_public_access = true
+  # Public, but only to admin_cidrs. Nodes reach the API through the private
+  # endpoint (on by default in this module), so they aren't in this list.
+  endpoint_public_access       = true
+  endpoint_public_access_cidrs = var.admin_cidrs
 
   enable_cluster_creator_admin_permissions = true
 

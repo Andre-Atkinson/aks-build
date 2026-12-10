@@ -8,6 +8,10 @@ spec:
   type: {{ .Values.service.type }}
   selector:
     app: {{ include "veeamon-tour.fullname" . }}
+  {{- with .Values.service.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   ports:
     - port: {{ .Values.service.port }}
       targetPort: {{ .Values.service.targetPort }}

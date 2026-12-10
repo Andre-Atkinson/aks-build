@@ -59,6 +59,10 @@ resource "azurerm_storage_account" "default" {
   location                 = azurerm_resource_group.default.location
   account_tier             = "Standard"
   account_replication_type = "LRS"
+
+  # The container below is private already; this stops anything in the
+  # account from ever being switched to anonymous read.
+  allow_nested_items_to_be_public = false
 }
 
 # Shared export/import location for Kasten K10 on both AKS and EKS.
@@ -102,6 +106,13 @@ resource "azurerm_kubernetes_cluster" "default" {
   }
 
   role_based_access_control_enabled = true
+
+  # Only these addresses can reach the cluster API. AKS also allows the
+  # cluster's own outbound IP (its Standard load balancer's) automatically,
+  # so nodes keep working.
+  api_server_access_profile {
+    authorized_ip_ranges = var.admin_cidrs
+  }
 
   tags = {
     environment = "k10-dr-demo"

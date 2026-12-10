@@ -21,3 +21,13 @@ variable "node_desired_size" {
   type        = number
   default     = 2
 }
+
+variable "admin_cidrs" {
+  description = "Addresses allowed to reach the cluster API, in CIDR form. orchestrator/*.py set this from ADMIN_CIDRS in .env, or the public IP of the machine running them."
+  type        = list(string)
+
+  validation {
+    condition     = length(var.admin_cidrs) > 0 && alltrue([for cidr in var.admin_cidrs : can(cidrhost(cidr, 0))])
+    error_message = "admin_cidrs needs at least one valid CIDR, e.g. 203.0.113.7/32."
+  }
+}

@@ -27,6 +27,7 @@ credentials are stored in this repo.
 - [Accessing the K10 dashboards](#accessing-the-k10-dashboards)
 - [Cross-cluster import](#cross-cluster-import)
 - [Optional: one demo hostname](#optional-one-demo-hostname)
+- [Who can reach what](#who-can-reach-what)
 - [Cost](#cost)
 - [Lifecycle](#lifecycle)
 - [CI and the app image](#ci-and-the-app-image)
@@ -86,8 +87,10 @@ python orchestrator/destroy.py
 ```
 
 `create.py` finishes by printing everything you need: K10 dashboard URLs
-and login tokens for both clusters, the demo app's URL, the demo hostname
-(if configured) and the two kubeconfig paths. `failover_demo.py` looks both
+for both clusters, the demo app's URL, the demo hostname (if configured) and
+the two kubeconfig paths. The dashboard login tokens go to
+`.kubeconfigs/dashboard-tokens.txt` rather than the screen; see
+[Accessing the K10 dashboards](#accessing-the-k10-dashboards). `failover_demo.py` looks both
 app addresses up from the clusters itself; pass `--aks-url` / `--eks-url`
 only to override them.
 
@@ -122,8 +125,10 @@ Everything in `.env` (copy from `.env.example`):
 | `AWS_REGION` | Yes | Default for `--aws-region` (default `ap-southeast-2`) |
 | `VEEAMON_IMAGE` | Yes | The demo app's image, e.g. `ghcr.io/andre-atkinson/veeamon-tour:sha-<commit>` from [CI](#ci-and-the-app-image) |
 | `K10_EULA_COMPANY` / `K10_EULA_EMAIL` | Yes | Accepting Kasten's EULA — the K10 chart won't install without them. Kept out of git on purpose. |
-| `EXPOSE_K10_DASHBOARD` | No | `true` puts a real LoadBalancer in front of each K10 dashboard instead of `kubectl port-forward`. Defaults `false` — see [Design notes](#design-notes). |
-| `MARIADB_ROOT_PASSWORD` / `MARIADB_APP_PASSWORD` | No | Leave blank to auto-generate (stored only in the in-cluster `veeamon-tour-mariadb` Secret, never written to disk) |
+| `ADMIN_CIDRS` | No | Who may reach both cluster APIs (and the K10 dashboards, if exposed): comma-separated IPs/CIDRs. Blank means just this machine's public IP, looked up at run time. See [Who can reach what](#who-can-reach-what). |
+| `EXPOSE_K10_DASHBOARD` | No | `true` puts a real LoadBalancer in front of each K10 dashboard instead of `kubectl port-forward`, open only to `ADMIN_CIDRS`. Defaults `false` — see [Design notes](#design-notes). |
+| `APP_ALLOWED_CIDRS` | No | Limits the demo app itself to these IPs/CIDRs. Blank (the default) leaves it open to everyone, e.g. an audience. |
+| `MARIADB_ROOT_PASSWORD` / `MARIADB_APP_PASSWORD` | No | Leave blank to auto-generate (stored only in the in-cluster `veeamon-tour-mariadb` Secret, never written to disk). Set, they reach helm on stdin, never its command line. |
 | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ZONE_ID`, `DEMO_HOSTNAME` | No | The [demo hostname](#optional-one-demo-hostname); skipped if any is blank |
 | `CLOUDFLARE_PROXIED` | No | `false` for a DNS-only record (default proxied) |
 
@@ -141,18 +146,22 @@ Not in `.env`:
 K10's token auth (`auth.tokenAuth.enabled` in `k8s/kasten-values.yaml`)
 means the dashboard accepts a Kubernetes ServiceAccount bearer token and
 delegates to normal RBAC — no separate K10 credential exists. `create.py`
-creates that ServiceAccount (`k10-dashboard-admin`) and mints a 24h token on
-both clusters, printing both at the end of the run.
+creates that ServiceAccount (`k10-dashboard-admin`) and mints a 4-hour token
+on both clusters. It saves them to `.kubeconfigs/dashboard-tokens.txt`,
+readable only by you, instead of printing them: the terminal is usually on
+screen while you record, and each token is K10 admin on its cluster. Open
+the file off camera.
 
 The ServiceAccount's permissions come from the K10 chart itself: it's listed
 under `auth.k10AdminUsers`, so the chart binds it to K10's own `k10-admin`
 and `k10-mc-admin` ClusterRoles and the `k10-ns-admin` Role — Kasten's
 documented admin permissions, not `cluster-admin`.
 
-Tokens expire after 24h. To get fresh ones without re-running everything:
+Tokens expire after 4 hours. To get fresh ones (they replace the file)
+without re-running everything:
 
 ```bash
-python orchestrator/dashboard_tokens.py
+python orchestrator/dashboard_tokens.py   # --duration-hours N for longer
 ```
 
 Paste the token into the dashboard's login field — not the URL bar. With
@@ -193,6 +202,44 @@ at Cloudflare's edge immediately rather than waiting on DNS caches. The app
 only serves plain HTTP, so if your zone forces HTTPS to origins, set
 `CLOUDFLARE_PROXIED=false` (a DNS-only record with a 60s TTL) or browse to
 `http://` explicitly.
+
+The scripts only ever touch a record they created themselves (they mark it
+with a comment). If `DEMO_HOSTNAME` already has an A, AAAA or CNAME record
+from somewhere else, `create.py` stops instead of replacing it, and
+`destroy.py` leaves it alone, so a typo can't take over a real site.
+
+## Who can reach what
+
+The clusters only live for a demo, but they're on the internet while they
+do, so the defaults are as closed as the demo allows:
+
+- **Cluster APIs.** Both the AKS and EKS API servers only accept
+  connections from `ADMIN_CIDRS`. Leave it blank and the scripts use this
+  machine's public IP (looked up from `checkip.amazonaws.com`) as a `/32`.
+  Set it if you'll run the scripts from more than one network, say creating
+  the clusters at home and recording at a venue: list every network up
+  front. AKS adds the cluster's own outbound IP automatically, and EKS nodes
+  use the private endpoint, so the clusters themselves are unaffected.
+- **If your IP changes anyway,** re-run `create.py` before you record (it's
+  idempotent, and Terraform updates both lists). `destroy.py` handles it on
+  its own: it re-opens the EKS API to your current IP before releasing load
+  balancers, since it needs that API to clean up.
+- **K10 dashboards** are reached by `kubectl port-forward` by default, which
+  goes through the restricted API. With `EXPOSE_K10_DASHBOARD=true`, their
+  load balancers also only admit `ADMIN_CIDRS`. They're plain HTTP, so
+  don't expose them on a network you don't trust.
+- **The demo app** is open to everyone by default, so an audience can use
+  it. `APP_ALLOWED_CIDRS` limits it; K10 restores the limit with the app, so
+  the EKS copy gets it too. Cloudflare's proxy connects from Cloudflare's own
+  IPs, so with a limit set, use `CLOUDFLARE_PROXIED=false`.
+- **Credentials on disk.** The kubeconfigs and the dashboard token file live
+  in `.kubeconfigs/` (gitignored), which the scripts create readable only by
+  you. The AKS kubeconfig is effectively cluster-admin.
+- **Containers.** The app runs as a non-root user with a read-only root
+  filesystem and no Linux capabilities. MariaDB's official image has to
+  start as root to set up its data directory, then drops to the `mysql`
+  user itself; it runs with privilege escalation turned off. EBS volumes on
+  EKS are encrypted.
 
 ## Cost
 
@@ -240,8 +287,9 @@ environment — nothing here auto-expires.
   `MC_` resource group, which Azure deletes with it.)
 - To preview a teardown without applying it, run `terraform plan -destroy`
   in `infra/azure` or `infra/aws`.
-- After destroying, `.kubeconfigs/*.yaml` and every `infra/*/terraform.tfstate*`
-  are stale/empty — safe to delete; `create.py` regenerates them.
+- After destroying, everything in `.kubeconfigs/` and every
+  `infra/*/terraform.tfstate*` is stale/empty — safe to delete; `create.py`
+  regenerates them.
 
 Not sure whether an environment from an earlier run is still up? Check for
 live Terraform state before running anything:
@@ -259,7 +307,9 @@ in place with K10's generated pairing values preserved).
 ## CI and the app image
 
 Two GitHub Actions workflows. Neither needs cloud credentials or creates
-anything billable.
+anything billable. `main` is protected: changes go through a pull request,
+and the Checks jobs (`terraform`, `helm`, `python`) must pass before it
+merges.
 
 - **Checks** (`.github/workflows/checks.yml`) runs on every pull request and
   push to `main`:
@@ -355,10 +405,14 @@ Decisions and bugs worth knowing about if you're modifying this repo:
   here terminates TLS in front of K10, so browsers dropped the cookie and a
   valid token bounced straight back to the login screen.
 - **Why `EXPOSE_K10_DASHBOARD` defaults to `false`.** A `LoadBalancer`
-  Service puts K10's login page on the public internet over plain HTTP;
-  port-forward tunnels through the Kubernetes API server, gated by whoever
-  already has your kubeconfig. Set it `true` if you want both dashboards
-  reachable without a foreground `kubectl port-forward` mid-recording.
+  Service serves K10's login page over plain HTTP; port-forward tunnels
+  through the Kubernetes API server, gated by your kubeconfig and
+  `ADMIN_CIDRS`. Set it `true` if you want both dashboards reachable without
+  a foreground `kubectl port-forward` mid-recording. K10's chart has no
+  source-range setting, so `cluster.install_k10` sets the standard
+  `load-balancer-source-ranges` annotation through
+  `externalGateway.annotations` (so the load balancer is never created
+  open), then patches `spec.loadBalancerSourceRanges` onto `gateway-ext`.
 - **AKS nodes are `Standard_D2as_v5`, not B-series.** AKS doesn't support
   B-series VMs for system node pools, and B-series v1 is retiring (November
   2028; new subscriptions already can't deploy it). D2as_v5 is the same

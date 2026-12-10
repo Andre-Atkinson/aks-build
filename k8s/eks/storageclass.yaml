@@ -11,3 +11,7 @@ provisioner: ebs.csi.aws.com
 volumeBindingMode: WaitForFirstConsumer
 parameters:
   type: gp3
+  # With the account's default EBS key (aws/ebs) unless one is named here.
+  # StorageClass parameters can't be changed in place: on a cluster built
+  # before this line, delete the StorageClass and re-run create.py.
+  encrypted: "true"
