@@ -5,7 +5,7 @@ variable "region" {
 }
 
 variable "kubernetes_version" {
-  description = "EKS Kubernetes minor version (kept aligned with the AKS build in infra/azure). Check `aws eks describe-cluster-versions` for the current STANDARD_SUPPORT default before relying on this."
+  description = "EKS Kubernetes minor version (kept aligned with the AKS build in infra/azure). Must be on Kasten's support matrix for the chart version in orchestrator/cluster.py (https://docs.kasten.io/latest/operating/support.html) AND in EKS standard support - check `aws eks describe-cluster-versions`. 1.36 leaves EKS standard support 2 Aug 2027."
   type        = string
   default     = "1.36"
 }

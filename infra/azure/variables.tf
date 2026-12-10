@@ -10,7 +10,7 @@ variable "location" {
 }
 
 variable "kubernetes_version" {
-  description = "AKS Kubernetes minor version (kept aligned with the EKS build in infra/aws). AKS versions age out of standard support and start requiring LTS enrollment - check `az aks get-versions --location <region> --output table` for a version showing 'KubernetesOfficial' (not just 'AKSLongTermSupport') before relying on this default."
+  description = "AKS Kubernetes minor version (kept aligned with the EKS build in infra/aws). Must be on Kasten's support matrix for the chart version in orchestrator/cluster.py (https://docs.kasten.io/latest/operating/support.html) AND in AKS standard support - check `az aks get-versions --location <region> --output table` for 'KubernetesOfficial', not just 'AKSLongTermSupport'. 1.36 reaches AKS end of life Jun 2027."
   type        = string
   default     = "1.36"
 }
@@ -22,7 +22,7 @@ variable "node_count" {
 }
 
 variable "node_vm_size" {
-  description = "Burstable B-series: enough headroom for K10 + the demo app, notably cheaper than general-purpose D-series for a short-lived cluster"
+  description = "2 vCPU / 8 GiB, about the same hourly price as the B2ms this replaced. Not B-series: AKS doesn't support B-series for system node pools, and B-series v1 is retiring (Nov 2028; new subscriptions already can't deploy it). Needs an x86-64-v3 CPU for Kasten 9.0.8+ - AMD EPYC Dasv5 qualifies."
   type        = string
-  default     = "Standard_B2ms"
+  default     = "Standard_D2as_v5"
 }

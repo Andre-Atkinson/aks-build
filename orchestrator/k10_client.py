@@ -6,26 +6,27 @@ the `kubernetes` package's CustomObjectsApi), not the K10 dashboard's
 internal HTTP API. CRDs are K10's documented extension point; the
 dashboard's HTTP API is not.
 
-Verified against a real K10 9.0.2 install, not just plausible from docs:
+What's been verified against a real K10 9.0.2 install:
 - The AKS-side backup+export flow (create_backup_export_policy + run_policy)
-  has actually completed successfully end to end on a live cluster.
+  completed end to end on a live cluster.
 - There is no `ImportPolicy` or generic `ActionSet` kind. Cross-cluster
   import is `action: import` on the same `Policy` kind used for backup/
   export (config.kio.kasten.io/v1alpha1), with `importParameters`. On-demand
   triggering of any Policy is a `RunAction` (actions.kio.kasten.io/v1alpha1)
   referencing the Policy via `spec.subject`.
-- `TransformSet` does exist as assumed (config.kio.kasten.io/v1alpha1).
-- A one-off restore from an imported restore point is a standalone
-  `RestoreAction` (actions.kio.kasten.io/v1alpha1) whose `spec.subject`
-  references the `RestorePoint` object (apps.kio.kasten.io/v1alpha1) by
-  name, with `spec.transforms[].transformSetRef` applying the TransformSet.
-- `receiveString` (create_backup_export_policy / create_import_policy) is
-  NOT a shared passphrase you can generate yourself - confirmed on a real
-  run: an arbitrary string on the import side fails with "cipher: message
-  authentication failed". It's a cryptographic envelope K10 generates on
-  the export side, obtainable only via the dashboard's "Show import
-  details" action - see create.py's Phase 4/5 and the README's
-  "Cross-cluster import" section for the manual step this requires.
+- `TransformSet` exists (config.kio.kasten.io/v1alpha1).
+- `receiveString` can't be invented: an arbitrary string on the import side
+  fails with "cipher: message authentication failed".
+
+Not yet exercised on a live cluster (added with the 9.0.12 update):
+- Reading the real `receiveString` back via the API (get_receive_string).
+  K10 generates it on the export side and documents it as "automatically
+  populated" on the ExportAction (https://docs.kasten.io/latest/api/actions.html);
+  the policy controller also writes it into the Policy's export action, which
+  is where other automation reads it from. An earlier version of this repo
+  concluded the dashboard's "Show import details" was the only source - but
+  that version re-patched the Policy's whole `actions` list on every run,
+  which wiped the generated value it was looking for.
 """
 
 from __future__ import annotations
@@ -42,51 +43,56 @@ APPS_GROUP = "apps.kio.kasten.io"
 APPS_VERSION = "v1alpha1"
 NAMESPACE = "kasten-io"
 
+DASHBOARD_SERVICE_ACCOUNT = "k10-dashboard-admin"
+
 
 class K10Client:
     def __init__(self, kube_config_path: str):
         api_client = kube_config.new_client_from_config(config_file=kube_config_path)
         self.custom = client.CustomObjectsApi(api_client)
         self.core = client.CoreV1Api(api_client)
-        self.rbac = client.RbacAuthorizationV1Api(api_client)
 
     # -- generic CR helpers -------------------------------------------------
-
-    def apply_namespaced(self, group: str, version: str, plural: str, namespace: str, body: dict):
-        name = body["metadata"]["name"]
-        try:
-            self.custom.get_namespaced_custom_object(group, version, namespace, plural, name)
-            return self.custom.patch_namespaced_custom_object(
-                group, version, namespace, plural, name, body
-            )
-        except client.exceptions.ApiException as exc:
-            if exc.status != 404:
-                raise
-            return self.custom.create_namespaced_custom_object(
-                group, version, namespace, plural, body
-            )
 
     def get_namespaced(self, group: str, version: str, plural: str, namespace: str, name: str):
         return self.custom.get_namespaced_custom_object(group, version, namespace, plural, name)
 
-    def apply_cluster_scoped(self, group: str, version: str, plural: str, body: dict):
-        name = body["metadata"]["name"]
+    def _get_or_none(self, group: str, version: str, plural: str, namespace: str, name: str):
         try:
-            self.custom.get_cluster_custom_object(group, version, plural, name)
-            return self.custom.patch_cluster_custom_object(group, version, plural, name, body)
+            return self.get_namespaced(group, version, plural, namespace, name)
         except client.exceptions.ApiException as exc:
-            if exc.status != 404:
-                raise
-            return self.custom.create_cluster_custom_object(group, version, plural, body)
+            if exc.status == 404:
+                return None
+            raise
+
+    def apply_namespaced(self, group: str, version: str, plural: str, namespace: str, body: dict):
+        """Create, or merge-patch if it exists. Note a JSON merge patch
+        replaces lists wholesale - callers that own a list K10 also writes
+        into (Policy.spec.actions) must carry K10's fields over themselves.
+        """
+        name = body["metadata"]["name"]
+        if self._get_or_none(group, version, plural, namespace, name) is None:
+            return self.custom.create_namespaced_custom_object(group, version, namespace, plural, body)
+        return self.custom.patch_namespaced_custom_object(group, version, namespace, plural, name, body)
+
+    def _wait_for_state(self, group: str, version: str, plural: str, name: str, timeout_seconds: int):
+        deadline = time.time() + timeout_seconds
+        while time.time() < deadline:
+            obj = self.get_namespaced(group, version, plural, NAMESPACE, name)
+            state = obj.get("status", {}).get("state")
+            if state in ("Complete", "Failed"):
+                return state, obj
+            time.sleep(10)
+        raise TimeoutError(f"{plural}/{name} did not finish within {timeout_seconds}s")
 
     # -- dashboard login -------------------------------------------------------
 
-    def ensure_dashboard_service_account(self, name: str = "k10-dashboard-admin", namespace: str = NAMESPACE):
-        """ServiceAccount + ClusterRoleBinding the K10 dashboard's token-auth
-        login accepts (auth.tokenAuth.enabled delegates to normal RBAC via
-        TokenReview - any authenticated ServiceAccount works, cluster-admin
-        is what the README's manual version used). Idempotent: safe to call
-        on every provisioning run.
+    def ensure_dashboard_service_account(self, name: str = DASHBOARD_SERVICE_ACCOUNT, namespace: str = NAMESPACE):
+        """The ServiceAccount the dashboard's token-auth login uses. Its
+        permissions come from the K10 chart itself: k8s/kasten-values.yaml
+        lists it under auth.k10AdminUsers, so the chart binds it to K10's own
+        k10-admin / k10-mc-admin ClusterRoles and k10-ns-admin Role - not
+        cluster-admin. Idempotent.
         """
         try:
             self.core.create_namespaced_service_account(
@@ -95,23 +101,10 @@ class K10Client:
         except client.exceptions.ApiException as exc:
             if exc.status != 409:
                 raise
-        try:
-            self.rbac.create_cluster_role_binding(
-                client.V1ClusterRoleBinding(
-                    metadata=client.V1ObjectMeta(name=name),
-                    role_ref=client.V1RoleRef(
-                        api_group="rbac.authorization.k8s.io", kind="ClusterRole", name="cluster-admin"
-                    ),
-                    subjects=[client.RbacV1Subject(kind="ServiceAccount", name=name, namespace=namespace)],
-                )
-            )
-        except client.exceptions.ApiException as exc:
-            if exc.status != 409:
-                raise
 
     def create_dashboard_token(
         self,
-        name: str = "k10-dashboard-admin",
+        name: str = DASHBOARD_SERVICE_ACCOUNT,
         namespace: str = NAMESPACE,
         duration_seconds: int = 24 * 60 * 60,
     ) -> str:
@@ -123,45 +116,12 @@ class K10Client:
         # audiences=[] (not the default None) - the client model's setter
         # rejects None outright even though the API itself treats an empty/
         # absent audiences list as "default to the apiserver's own audience",
-        # which is what `kubectl create token` relies on and what the earlier
-        # TokenReview checks against both clusters were validated with.
+        # which is what `kubectl create token` relies on.
         token_request = client.AuthenticationV1TokenRequest(
             spec=client.V1TokenRequestSpec(audiences=[], expiration_seconds=duration_seconds)
         )
         resp = self.core.create_namespaced_service_account_token(name, namespace, token_request)
         return resp.status.token
-
-    def create_ebs_volume_snapshot_class(self, name: str = "csi-ebs-vsc"):
-        """VolumeSnapshotClass for ebs.csi.aws.com, annotated for K10.
-
-        Cluster-scoped, so this can't go through apply_namespaced. Mirrors
-        the AKS-side csi-azuredisk-vsc pattern (which AKS ships a working
-        snapshotter for out of the box, so it's created via Terraform there
-        without hitting the plan-time CRD problem this avoids on EKS).
-        """
-        vsc = {
-            "apiVersion": "snapshot.storage.k8s.io/v1",
-            "kind": "VolumeSnapshotClass",
-            "metadata": {
-                "name": name,
-                "annotations": {"k10.kasten.io/is-snapshot-class": "true"},
-            },
-            "driver": "ebs.csi.aws.com",
-            "deletionPolicy": "Delete",
-        }
-        return self.apply_cluster_scoped(
-            "snapshot.storage.k8s.io", "v1", "volumesnapshotclasses", vsc
-        )
-
-    def _wait_for_state(self, group: str, version: str, plural: str, name: str, timeout_seconds: int):
-        deadline = time.time() + timeout_seconds
-        while time.time() < deadline:
-            obj = self.get_namespaced(group, version, plural, NAMESPACE, name)
-            state = obj.get("status", {}).get("state")
-            if state in ("Complete", "Failed"):
-                return state, obj
-            time.sleep(10)
-        raise TimeoutError(f"{plural}/{name} did not finish within {timeout_seconds}s")
 
     # -- profiles -------------------------------------------------------------
 
@@ -216,27 +176,31 @@ class K10Client:
         app_namespace: str,
         backup_profile_name: str,
         export_profile_name: str,
-        receive_string: str = "",
         schedule: str = "@daily",
     ):
         """Policy with separate backup and export actions (each action kind
-        gets its own `<action>Parameters` sibling - a single action entry
-        with both backupParameters and exportParameters, which the original
-        version of this file used, is not how K10 structures it).
+        gets its own `<action>Parameters` sibling).
 
-        `receive_string` is NOT a shared passphrase you can invent - it's a
-        cryptographic envelope K10 generates on the export side. Confirmed
-        on a real run: supplying an arbitrary string on the import side
-        fails with "cipher: message authentication failed". Leave this
-        unset and get the real value from the dashboard's "Show import
-        details" action on this policy's export instead.
+        K10 generates the export's `receiveString` (and a `migrationToken`
+        Secret reference) and writes them into this Policy's export action.
+        On a re-run they're carried over from the live object: the merge
+        patch below replaces the whole `actions` list, and dropping them
+        would make K10 pair the export with a new key - breaking any import
+        policy already set up on the other cluster.
         """
         export_parameters = {
             "exportData": {"enabled": True},
             "profile": {"name": export_profile_name, "namespace": NAMESPACE},
         }
-        if receive_string:
-            export_parameters["receiveString"] = receive_string
+        existing = self._get_or_none(CONFIG_GROUP, CONFIG_VERSION, "policies", NAMESPACE, name)
+        if existing:
+            for action in existing.get("spec", {}).get("actions", []):
+                if action.get("action") == "export":
+                    for key in ("receiveString", "migrationToken"):
+                        value = action.get("exportParameters", {}).get(key)
+                        if value:
+                            export_parameters[key] = value
+
         policy = {
             "apiVersion": f"{CONFIG_GROUP}/{CONFIG_VERSION}",
             "kind": "Policy",
@@ -267,18 +231,43 @@ class K10Client:
         }
         return self.apply_namespaced(CONFIG_GROUP, CONFIG_VERSION, "policies", NAMESPACE, policy)
 
+    def get_receive_string(self, policy_name: str, app_namespace: str, timeout_seconds: int = 300) -> str:
+        """The export's pairing value for the destination cluster's import
+        policy - what the dashboard shows under "Show import details".
+
+        Checks the Policy's export action first (where the policy controller
+        writes it), then the most recent ExportAction in the app namespace -
+        the location Kasten's API docs document, where it's in `spec` today
+        and slated to move to `status`. Call after the policy has run once.
+        """
+        deadline = time.time() + timeout_seconds
+        while time.time() < deadline:
+            policy = self.get_namespaced(CONFIG_GROUP, CONFIG_VERSION, "policies", NAMESPACE, policy_name)
+            for action in policy.get("spec", {}).get("actions", []):
+                if action.get("action") == "export":
+                    value = action.get("exportParameters", {}).get("receiveString")
+                    if value:
+                        return value
+
+            exports = self.custom.list_namespaced_custom_object(
+                ACTIONS_GROUP, ACTIONS_VERSION, app_namespace, "exportactions"
+            )["items"]
+            for item in sorted(exports, key=lambda i: i["metadata"]["creationTimestamp"], reverse=True):
+                value = item.get("spec", {}).get("receiveString") or item.get("status", {}).get("receiveString")
+                if value:
+                    return value
+            time.sleep(5)
+        raise TimeoutError(
+            f"No receiveString on Policy {policy_name} or any ExportAction in {app_namespace} after "
+            f"{timeout_seconds}s - fall back to the AKS dashboard's 'Show import details' on that policy"
+        )
+
     def create_import_policy(
         self, name: str, import_profile_name: str, receive_string: str, schedule: str = "@daily"
     ):
         """Policy with an import action - the destination-cluster counterpart
-        to create_backup_export_policy.
-
-        `receive_string` must be the real value from the source policy's
-        export action - "Show import details" in the K10 dashboard - not an
-        arbitrary string. Not called anywhere in this repo's own scripts
-        (see create.py's Phase 5), since there's no confirmed way to obtain
-        that real value without the dashboard; kept here for scripting the
-        rest of the setup once you've copied it out yourself.
+        to create_backup_export_policy. `receive_string` must be the value
+        K10 generated for the source policy's export (get_receive_string).
         """
         policy = {
             "apiVersion": f"{CONFIG_GROUP}/{CONFIG_VERSION}",
@@ -334,8 +323,7 @@ class K10Client:
         """Poll a Policy's own status until K10's controller finishes
         validating it. Without this, a RunAction created immediately after
         the Policy fails instantly with "Cannot execute action for an
-        invalid policy" - confirmed on a real run: the same Policy, run
-        again a few minutes later with no changes, worked fine.
+        invalid policy" (seen on a real run).
         """
         deadline = time.time() + timeout_seconds
         while time.time() < deadline:
@@ -373,44 +361,20 @@ class K10Client:
         state, obj = self._wait_for_state(ACTIONS_GROUP, ACTIONS_VERSION, "runactions", name, timeout_seconds)
         return state, obj.get("status", {}).get("restorePoint")
 
-    def latest_restore_point(self):
-        """Most recently created RestorePoint - lets failover_demo.py find the
-        one create.py's import step produced without a name being manually
-        passed between script runs.
+    def latest_restore_point(self, app_name: str):
+        """Most recent restore point for an app, by name - so failover_demo.py
+        can tell you which one to pick in the dashboard.
+
+        Lists RestorePointContents (cluster-scoped), not RestorePoints: on the
+        import cluster the app's namespace doesn't exist until you restore it,
+        and Kasten keeps restore points for a missing namespace only as
+        RestorePointContents, labelled k10.kasten.io/appName
+        (https://docs.kasten.io/latest/api/restorepoints.html).
         """
-        items = self.custom.list_namespaced_custom_object(
-            APPS_GROUP, APPS_VERSION, NAMESPACE, "restorepoints"
+        items = self.custom.list_cluster_custom_object(
+            APPS_GROUP, APPS_VERSION, "restorepointcontents",
+            label_selector=f"k10.kasten.io/appName={app_name}",
         )["items"]
         if not items:
             return None
         return max(items, key=lambda item: item["metadata"]["creationTimestamp"])
-
-    def restore_from_restore_point(
-        self, restore_point_name: str, restore_profile_name: str, transform_set_name: str,
-        timeout_seconds: int = 1800,
-    ):
-        """Standalone RestoreAction against an imported RestorePoint, applying
-        a TransformSet (e.g. to rewrite the storage class for the target
-        cluster). Returns the final state ("Complete" or "Failed").
-        """
-        restore_action = {
-            "apiVersion": f"{ACTIONS_GROUP}/{ACTIONS_VERSION}",
-            "kind": "RestoreAction",
-            "metadata": {"generateName": "veeamon-tour-restore-", "namespace": NAMESPACE},
-            "spec": {
-                "subject": {
-                    "apiVersion": f"{APPS_GROUP}/{APPS_VERSION}",
-                    "kind": "RestorePoint",
-                    "name": restore_point_name,
-                    "namespace": NAMESPACE,
-                },
-                "profile": {"name": restore_profile_name, "namespace": NAMESPACE},
-                "transforms": [{"transformSetRef": {"name": transform_set_name, "namespace": NAMESPACE}}],
-            },
-        }
-        created = self.custom.create_namespaced_custom_object(
-            ACTIONS_GROUP, ACTIONS_VERSION, NAMESPACE, "restoreactions", restore_action
-        )
-        name = created["metadata"]["name"]
-        state, _ = self._wait_for_state(ACTIONS_GROUP, ACTIONS_VERSION, "restoreactions", name, timeout_seconds)
-        return state

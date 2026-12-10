@@ -1,0 +1,29 @@
+# Helm values for Kasten K10, shared by both clusters. The chart version is
+# pinned in orchestrator/cluster.py (K10_CHART_VERSION). create.py adds three
+# more values on the command line:
+#   eula.company / eula.email  - from K10_EULA_COMPANY / K10_EULA_EMAIL in .env
+#                                (the chart refuses to render without them once
+#                                eula.accept is true; kept out of git on purpose)
+#   externalGateway.create     - from --expose-dashboard / EXPOSE_K10_DASHBOARD
+
+eula:
+  accept: true
+
+auth:
+  # Dashboard login with a Kubernetes ServiceAccount bearer token, checked via
+  # TokenReview and normal RBAC - no separate K10 credential exists.
+  tokenAuth:
+    enabled: true
+
+  # K10 defaults this to true, which marks the session cookie Secure - browsers
+  # then silently drop it over plain HTTP, and a valid token bounces straight
+  # back to the login screen. Nothing here terminates TLS in front of K10
+  # (port-forward and the optional gateway-ext LoadBalancer are both HTTP).
+  secureCookies: false
+
+  # The chart binds these users to K10's own k10-admin / k10-mc-admin
+  # ClusterRoles and the k10-ns-admin Role in kasten-io - Kasten's documented
+  # admin permissions, instead of cluster-admin. This is the ServiceAccount
+  # orchestrator/k10_client.py creates and mints dashboard tokens for.
+  k10AdminUsers:
+    - system:serviceaccount:kasten-io:k10-dashboard-admin

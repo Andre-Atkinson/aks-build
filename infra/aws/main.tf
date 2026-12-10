@@ -1,12 +1,40 @@
 terraform {
+  required_version = ">= 1.8"
+
+  # Exact pins, not ~> ranges: HashiCorp's CI was breached on 5 Dec 2026
+  # (HCSEC-2026-64) and it asks users to avoid upgrades until it finishes
+  # rotating signing credentials. Every version here was released before
+  # 5 Dec, and .terraform.lock.hcl holds checksums cross-checked against
+  # lock files other projects committed before that date. Bump deliberately,
+  # one provider at a time, once HashiCorp closes the incident.
+  #
+  # tls/time/cloudinit/null aren't used directly here - the EKS module and its
+  # submodules require them with open-ended ">=" constraints, so they're
+  # pinned at the root to stop them floating to a post-breach release.
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = "~> 6.0"
+      version = "6.75.0" # released 3 Dec 2026
     }
     random = {
       source  = "hashicorp/random"
-      version = "~> 3.6"
+      version = "3.9.1"
+    }
+    tls = {
+      source  = "hashicorp/tls"
+      version = "4.4.2"
+    }
+    time = {
+      source  = "hashicorp/time"
+      version = "0.14.2"
+    }
+    cloudinit = {
+      source  = "hashicorp/cloudinit"
+      version = "2.4.1"
+    }
+    null = {
+      source  = "hashicorp/null"
+      version = "3.3.2"
     }
   }
 }
@@ -27,7 +55,7 @@ locals {
 
 module "vpc" {
   source  = "terraform-aws-modules/vpc/aws"
-  version = "~> 5.0"
+  version = "6.9.0" # exact: module code isn't covered by .terraform.lock.hcl
 
   name = local.name
   cidr = "10.90.0.0/16"
@@ -77,7 +105,7 @@ resource "aws_iam_role_policy_attachment" "ebs_csi" {
 
 module "eks" {
   source  = "terraform-aws-modules/eks/aws"
-  version = "~> 21.0"
+  version = "21.30.2" # exact: module code isn't covered by .terraform.lock.hcl
 
   name               = local.name
   kubernetes_version = var.kubernetes_version
@@ -100,8 +128,12 @@ module "eks" {
   }
 
   # K10 needs: (1) the EBS CSI driver to snapshot/provision volumes, and
-  # (2) the external-snapshotter CRDs/controller (installed separately in
-  # infra/kasten-aws, since EKS does not ship them by default).
+  # (2) the CSI snapshot controller + VolumeSnapshot CRDs, which EKS doesn't
+  # ship by default. The managed snapshot-controller add-on (AWS's
+  # recommended route, includes the CRDs) replaces the community piraeus.io
+  # Helm chart this repo used to install - and because the CRDs now exist as
+  # soon as this apply finishes, k8s/eks/volumesnapshotclass.yaml can be
+  # applied like any other manifest.
   #
   # vpc-cni and eks-pod-identity-agent need before_compute=true - without it,
   # the module creates the node group before the CNI addon exists, so nodes
@@ -117,8 +149,9 @@ module "eks" {
     eks-pod-identity-agent = {
       before_compute = true
     }
-    coredns    = {}
-    kube-proxy = {}
+    coredns             = {}
+    kube-proxy          = {}
+    snapshot-controller = {}
     vpc-cni = {
       before_compute = true
     }

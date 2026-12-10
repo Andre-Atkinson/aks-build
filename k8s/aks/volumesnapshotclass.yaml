@@ -1,0 +1,13 @@
+# AKS already ships a csi-azuredisk-vsc VolumeSnapshotClass; this marks it as
+# the one K10 should use. Applied with `kubectl apply --server-side
+# --force-conflicts`, so it takes over the existing object rather than failing.
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: csi-azuredisk-vsc
+  annotations:
+    k10.kasten.io/is-snapshot-class: "true"
+driver: disk.csi.azure.com
+deletionPolicy: Delete
+parameters:
+  incremental: "true"
