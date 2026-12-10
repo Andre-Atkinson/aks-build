@@ -39,6 +39,9 @@ def main():
         help="Skip releasing EKS load balancers/volumes first (only if the EKS cluster is already gone)",
     )
     args = parser.parse_args()
+    # Terraform needs the variable for destroy too; it's also what lets this
+    # machine back into the EKS API below if your IP changed since create.py.
+    admin_cidrs = cloud.admin_cidrs()
 
     if demo_dns.configured():
         print(f"==> Removing DNS record {demo_dns.hostname()}")
@@ -51,7 +54,11 @@ def main():
     if not args.skip_eks_cleanup and EKS_KUBECONFIG.exists():
         print("==> Releasing load balancers and volumes on EKS")
         try:
-            cluster.release_cloud_resources(str(EKS_KUBECONFIG), [APP_NAMESPACE])
+            cluster_name = cloud.terraform_output(str(INFRA / "aws")).get("cluster_name")
+            if cluster_name and cloud.allow_eks_api_access(args.aws_region, cluster_name, admin_cidrs):
+                cluster.release_cloud_resources(str(EKS_KUBECONFIG), [APP_NAMESPACE])
+            else:
+                print("    EKS cluster is already gone - nothing to release.")
         except cluster.LeftoverLoadBalancers as exc:
             print(f"    {exc}\n    Not destroying the VPC - it would fail on these. Delete them, then re-run.")
             return 1
@@ -59,13 +66,15 @@ def main():
             print(f"    Couldn't reach EKS ({type(exc).__name__}: {exc}) - assuming it's already gone.")
 
     print("==> Destroying EKS + VPC")
-    cloud.terraform_destroy(str(INFRA / "aws"), variables={"region": args.aws_region})
+    cloud.terraform_destroy(str(INFRA / "aws"), variables={"region": args.aws_region, "admin_cidrs": admin_cidrs})
 
     # No in-cluster cleanup needed on AKS: its load balancers, public IPs and
     # disks all live in the cluster's MC_ resource group, which Azure deletes
     # along with the cluster.
     print("==> Destroying AKS + storage account")
-    cloud.terraform_destroy(str(INFRA / "azure"), variables={"subscription_id": args.subscription_id})
+    cloud.terraform_destroy(
+        str(INFRA / "azure"), variables={"subscription_id": args.subscription_id, "admin_cidrs": admin_cidrs}
+    )
 
     print("\nDone. Double check the Azure and AWS consoles for anything left behind.")
 

@@ -16,10 +16,12 @@ import os
 import sys
 from pathlib import Path
 
+import yaml
 from dotenv import load_dotenv
 
 import cloud
 import cluster
+import dashboard_tokens
 import demo_dns
 from k10_client import K10Client
 
@@ -61,15 +63,23 @@ def main():
     )
     args = parser.parse_args()
 
-    KUBECONFIG_DIR.mkdir(exist_ok=True)
+    # Both cluster APIs - and the K10 dashboards, if exposed - only admit these.
+    admin_cidrs = cloud.admin_cidrs()
+    # Blank (the default) leaves the demo app open to everyone, e.g. an audience.
+    app_cidrs = cloud.parse_cidrs(os.environ.get("APP_ALLOWED_CIDRS", ""))
+    print(f"==> Cluster APIs will only accept connections from {', '.join(admin_cidrs)}")
+
+    cloud.private_dir(KUBECONFIG_DIR)
 
     # --- Phase 1: cloud infrastructure (Terraform) --------------------------
     print("==> Provisioning AKS + Azure Blob storage")
-    cloud.terraform_apply(str(INFRA / "azure"), variables={"subscription_id": args.subscription_id})
+    cloud.terraform_apply(
+        str(INFRA / "azure"), variables={"subscription_id": args.subscription_id, "admin_cidrs": admin_cidrs}
+    )
     azure_out = cloud.terraform_output(str(INFRA / "azure"))
 
     print("==> Provisioning EKS + VPC")
-    cloud.terraform_apply(str(INFRA / "aws"), variables={"region": args.aws_region})
+    cloud.terraform_apply(str(INFRA / "aws"), variables={"region": args.aws_region, "admin_cidrs": admin_cidrs})
     aws_out = cloud.terraform_output(str(INFRA / "aws"))
 
     aks_kubeconfig = cloud.write_aks_kubeconfig(
@@ -94,6 +104,7 @@ def main():
         cluster.install_k10(
             kubeconfig,
             expose_dashboard=args.expose_dashboard,
+            allowed_cidrs=admin_cidrs,
             eula_company=args.eula_company,
             eula_email=args.eula_email,
         )
@@ -108,12 +119,7 @@ def main():
         )
 
     print("==> Creating the dashboard login ServiceAccount and minting tokens")
-    aks_k10.ensure_dashboard_service_account()
-    eks_k10.ensure_dashboard_service_account()
-    aks_dashboard_token = aks_k10.create_dashboard_token()
-    eks_dashboard_token = eks_k10.create_dashboard_token()
-    aks_dashboard_url = cluster.dashboard_url(aks_kubeconfig, ".kubeconfigs/aks.yaml", 8080)
-    eks_dashboard_url = cluster.dashboard_url(eks_kubeconfig, ".kubeconfigs/eks.yaml", 8081)
+    dashboard_urls = dashboard_tokens.mint()
 
     # --- Phase 3: deploy the VeeamON Tour app onto AKS ----------------------
     print("==> Deploying VeeamON Tour app to AKS")
@@ -123,14 +129,19 @@ def main():
         "--namespace", APP_NAMESPACE, "--create-namespace",
         "--set", f"image.repository={image_repo}",
         "--set", f"image.tag={image_tag or 'latest'}",
+        "--values", "-",
     ]
-    # Left unset, templates/mariadb-secret.yaml auto-generates these and
-    # stores them only in the in-cluster Secret - these overrides are optional.
-    if os.environ.get("MARIADB_ROOT_PASSWORD"):
-        helm_args += ["--set", f"mariadb.auth.rootPassword={os.environ['MARIADB_ROOT_PASSWORD']}"]
-    if os.environ.get("MARIADB_APP_PASSWORD"):
-        helm_args += ["--set", f"mariadb.auth.password={os.environ['MARIADB_APP_PASSWORD']}"]
-    cluster.helm(*helm_args, kubeconfig=aks_kubeconfig)
+    # Left unset, templates/mariadb-secret.yaml auto-generates the passwords
+    # and stores them only in the in-cluster Secret - these overrides are
+    # optional. They go to helm on stdin, not as --set arguments, which any
+    # process on this machine could read with `ps`.
+    auth = {
+        key: os.environ[env]
+        for key, env in (("rootPassword", "MARIADB_ROOT_PASSWORD"), ("password", "MARIADB_APP_PASSWORD"))
+        if os.environ.get(env)
+    }
+    values = {"mariadb": {"auth": auth}, "service": {"loadBalancerSourceRanges": app_cidrs}}
+    cluster.helm(*helm_args, kubeconfig=aks_kubeconfig, stdin=yaml.safe_dump(values))
 
     print("==> Waiting for the VeeamON Tour app's LoadBalancer IP")
     aks_app_address = cluster.wait_for_loadbalancer(aks_kubeconfig, APP_NAMESPACE, APP_SERVICE)
@@ -169,13 +180,12 @@ def main():
         f"\n{'=' * 72}\n"
         f"Demo is ready - everything you need is below.\n"
         f"{'=' * 72}\n"
-        f"\nK10 dashboard tokens (ServiceAccount k10-dashboard-admin, 24h - paste into the\n"
-        f"login field, not the URL bar; orchestrator/dashboard_tokens.py mints fresh ones):\n"
-        f"  AKS token: {aks_dashboard_token}\n"
-        f"  EKS token: {eks_dashboard_token}\n"
         f"\nK10 dashboard URLs:\n"
-        f"  AKS: {aks_dashboard_url}\n"
-        f"  EKS: {eks_dashboard_url}\n"
+        f"  AKS: {dashboard_urls['AKS']}\n"
+        f"  EKS: {dashboard_urls['EKS']}\n"
+        f"Login tokens ({dashboard_tokens.DEFAULT_HOURS}h) are in {dashboard_tokens.TOKENS_FILE.relative_to(REPO_ROOT)}"
+        f" - open it off camera.\n"
+        f"orchestrator/dashboard_tokens.py mints fresh ones.\n"
         f"\nVeeamON Tour app: {webapp_url}\n"
         + (f"Demo hostname:    {demo_url} (-> AKS until failover_demo.py flips it)\n" if demo_url else "")
         + f"\nThe backup has been exported from AKS and imported into EKS"

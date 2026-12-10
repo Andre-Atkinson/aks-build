@@ -15,9 +15,18 @@ spec:
       labels:
         app: {{ include "veeamon-tour.mariadbHost" . }}
     spec:
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: mariadb
           image: "{{ .Values.mariadb.image.repository }}:{{ .Values.mariadb.image.tag }}"
+          # The official image's entrypoint starts as root to fix ownership of
+          # the data directory, then drops to the mysql user itself (gosu), so
+          # it can't take runAsNonRoot or drop every capability. It doesn't
+          # need setuid binaries, though.
+          securityContext:
+            allowPrivilegeEscalation: false
           ports:
             - containerPort: 3306
           env:
