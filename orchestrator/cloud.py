@@ -1,4 +1,4 @@
-"""Cross-platform, SDK-first helpers for talking to Azure and AWS.
+"""Cross-platform, SDK-first helpers for Terraform, Azure and AWS.
 
 Deliberately avoids the PowerShell `Az` module the old create.ps1 depended
 on. Azure auth goes through azure-identity's DefaultAzureCredential (works
@@ -12,6 +12,8 @@ shelling out to `aws eks get-token`. There's no pure-boto3 way around that
 without re-implementing the AWS CLI's token command, so the EKS kubeconfig
 written here still references the `aws` CLI as its exec plugin - everything
 else (cluster lookup, kubeconfig generation) is direct SDK calls.
+
+Anything that runs inside a cluster (Helm, kubectl, K8s API) is in cluster.py.
 """
 
 from __future__ import annotations
@@ -19,14 +21,13 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import time
 from pathlib import Path
 
 import boto3
+import yaml
 from azure.identity import DefaultAzureCredential
 from azure.mgmt.containerservice import ContainerServiceClient
 from azure.mgmt.storage import StorageManagementClient
-from kubernetes import client as k8s_client, config as k8s_config
 
 
 def terraform_output(directory: str) -> dict:
@@ -47,18 +48,25 @@ def _tf_env(variables: dict | None) -> dict:
     for key, value in (variables or {}).items():
         # Terraform's HCL bool parser only accepts lowercase "true"/"false" -
         # Python's str(True) gives "True", which fails with "a bool is
-        # required; to convert from string, use lowercase true". Confirmed
-        # on a real apply: this broke every TF_VAR_expose_dashboard call.
+        # required; to convert from string, use lowercase true".
         if isinstance(value, bool):
             value = "true" if value else "false"
         env[f"TF_VAR_{key}"] = str(value)
     return env
 
 
+def _terraform_init(directory: str, env: dict) -> None:
+    # Plain init, never -upgrade: provider versions come from the committed
+    # .terraform.lock.hcl, whose checksums were verified against pre-breach
+    # records (see the comment at the top of infra/*/main.tf). init only adds
+    # the local platform's h1: hash after checking the download against them.
+    subprocess.run(["terraform", "init", "-input=false"], cwd=directory, check=True, env=env)
+
+
 def terraform_apply(directory: str, variables: dict | None = None, auto_approve: bool = True) -> None:
     env = _tf_env(variables)
-    subprocess.run(["terraform", "init"], cwd=directory, check=True, env=env)
-    args = ["terraform", "apply"]
+    _terraform_init(directory, env)
+    args = ["terraform", "apply", "-input=false"]
     if auto_approve:
         args.append("-auto-approve")
     subprocess.run(args, cwd=directory, check=True, env=env)
@@ -66,7 +74,8 @@ def terraform_apply(directory: str, variables: dict | None = None, auto_approve:
 
 def terraform_destroy(directory: str, variables: dict | None = None, auto_approve: bool = True) -> None:
     env = _tf_env(variables)
-    args = ["terraform", "destroy"]
+    _terraform_init(directory, env)
+    args = ["terraform", "destroy", "-input=false"]
     if auto_approve:
         args.append("-auto-approve")
     subprocess.run(args, cwd=directory, check=True, env=env)
@@ -77,10 +86,8 @@ def write_aks_kubeconfig(subscription_id: str, resource_group: str, cluster_name
     client = ContainerServiceClient(credential, subscription_id)
     creds = client.managed_clusters.list_cluster_user_credentials(resource_group, cluster_name)
     # The SDK already returns the raw kubeconfig YAML as a bytearray, not
-    # base64 text - no decoding needed (confirmed by inspecting the actual
-    # returned value; it starts with "apiVersion: v1\nclusters:...").
-    kubeconfig_bytes = bytes(creds.kubeconfigs[0].value)
-    Path(out_path).write_bytes(kubeconfig_bytes)
+    # base64 text - no decoding needed.
+    Path(out_path).write_bytes(bytes(creds.kubeconfigs[0].value))
     return out_path
 
 
@@ -124,27 +131,5 @@ def write_eks_kubeconfig(region: str, cluster_name: str, out_path: str) -> str:
             }
         ],
     }
-
-    import yaml  # local import: only needed by this one function
-
     Path(out_path).write_text(yaml.safe_dump(kubeconfig))
     return out_path
-
-
-def wait_for_loadbalancer_ip(
-    kube_config_path: str, namespace: str, service_name: str, timeout_seconds: int = 300
-) -> str:
-    """Poll a Service until the cloud provider assigns it an external IP
-    (or hostname, for AWS's Classic Load Balancer - which vends a DNS name,
-    not a raw IP).
-    """
-    api_client = k8s_config.new_client_from_config(config_file=kube_config_path)
-    core = k8s_client.CoreV1Api(api_client)
-    deadline = time.time() + timeout_seconds
-    while time.time() < deadline:
-        svc = core.read_namespaced_service(service_name, namespace)
-        ingress = (svc.status.load_balancer.ingress or [None])[0] if svc.status.load_balancer else None
-        if ingress and (ingress.ip or ingress.hostname):
-            return ingress.ip or ingress.hostname
-        time.sleep(10)
-    raise TimeoutError(f"{service_name}/{namespace} had no LoadBalancer IP after {timeout_seconds}s")

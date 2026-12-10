@@ -2,16 +2,15 @@
 
 Cross-cloud Kasten K10 disaster-recovery demo. Provisions an AKS cluster and
 an EKS cluster, installs Kasten K10 on both, deploys a small two-tier demo
-app ("VeeamON Tour") to AKS, backs it up to Azure Blob, imports that backup
-into EKS with a storage-class transform, then simulates an AKS failure and
-walks through restoring onto EKS. An optional Cloudflare DNS load balancer
-can sit on top for a single URL that fails over automatically.
+app ("VeeamON Tour") to AKS, backs it up to Azure Blob, and imports that
+backup into EKS - all in one command. A second script then simulates an AKS
+failure while you restore onto EKS on camera. An optional Cloudflare DNS
+record gives you one hostname that follows the app across.
 
 > **This provisions real, billed Azure and AWS resources.** Nothing runs on
 > a schedule — you invoke each script yourself, and `destroy.py` tears
-> everything down again. Review the Terraform plans before applying, and
-> destroy promptly after a demo (see [Cost](#cost) and
-> [Lifecycle](#lifecycle)).
+> everything down again. Destroy promptly after a demo (see [Cost](#cost)
+> and [Lifecycle](#lifecycle)).
 
 Runs on macOS/Linux/Windows via Python + Terraform + Helm — no PowerShell,
 no `Az` module. Cloud auth comes from your `az login` session and the
@@ -27,21 +26,28 @@ credentials are stored in this repo.
 - [Configuration reference](#configuration-reference)
 - [Accessing the K10 dashboards](#accessing-the-k10-dashboards)
 - [Cross-cluster import](#cross-cluster-import)
+- [Optional: one demo hostname](#optional-one-demo-hostname)
 - [Cost](#cost)
 - [Lifecycle](#lifecycle)
+- [Version pins and the HashiCorp incident](#version-pins-and-the-hashicorp-incident)
 - [Design notes](#design-notes)
 
 ## Prerequisites
 
-- `terraform` >= 1.7, `helm`, `kubectl`
+- `terraform` >= 1.8 — see [Version pins](#version-pins-and-the-hashicorp-incident)
+  before upgrading it
+- `helm` 4.x (tested with 4.3) and `kubectl` (within one minor version of the
+  clusters' Kubernetes 1.36)
 - `az` CLI, logged in (`az login`)
-- `aws` CLI, configured (`aws configure` or SSO) — also required at runtime
-  by the EKS kubeconfig's exec plugin
+- `aws` CLI v2, configured (`aws configure` or SSO) — also required at
+  runtime by the EKS kubeconfig's exec plugin
 - Python 3.11+
 - Docker with `buildx`, and a container registry you can push to (Docker
-  Hub, ACR, ECR) for the demo app's image
-- Optional: a Cloudflare account with a zone, if you want the DNS-failover
-  add-on
+  Hub, ACR, ECR, GHCR) for the demo app's image
+- Optional: a Cloudflare account with a zone, for the
+  [demo hostname](#optional-one-demo-hostname)
+
+On macOS: `brew install helm awscli kubernetes-cli`.
 
 ## Setup
 
@@ -50,7 +56,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r orchestrator/requirements.txt
 
-cp .env.example .env   # fill in AZURE_SUBSCRIPTION_ID, AWS_REGION, VEEAMON_IMAGE
+cp .env.example .env   # fill in the required fields
 ```
 
 `.env` is the only place config lives for this demo — gitignored, loaded
@@ -67,56 +73,43 @@ automatically by every `orchestrator/*.py` script. See
 docker buildx build --platform linux/amd64 -t <registry>/veeamon-tour:latest \
   --push app/veeamon-tour/frontend
 
-# 2. Provision both clusters, install K10, deploy the app, and run a backup.
-#    Every step is idempotent - safe to re-run.
+# 2. Provision both clusters, install K10, deploy the app, back it up on AKS
+#    and import it into EKS. Every step is idempotent - safe to re-run.
 python orchestrator/create.py
-```
 
-`create.py` finishes by printing everything you need: K10 dashboard URLs
-and login tokens for both clusters, the demo app's URL, and the two
-kubeconfig paths. It also prints the one manual step needed next — see
-[Cross-cluster import](#cross-cluster-import) — because that step genuinely
-can't be automated (K10 requires it to happen through the dashboard).
+# 3. Record the demo: this captures the baseline count, breaks AKS, tells you
+#    which restore point to use, then polls EKS until the app is back - you
+#    click Restore in the EKS K10 dashboard yourself, on camera.
+python orchestrator/failover_demo.py            # or --mode corrupt
 
-```bash
-# 3. Manual: set up the EKS import (see "Cross-cluster import" below)
-
-# 4. Record the demo: simulate an AKS failure, then click Restore in the
-#    EKS K10 dashboard yourself (on camera). This script captures the
-#    baseline count, breaks AKS, tells you what to restore, and polls until
-#    EKS matches.
-python orchestrator/failover_demo.py \
-  --aks-url http://<aks-app-ip> --eks-url http://<eks-app-ip>
-
-# 5. (Optional) Cloudflare failover DNS - apply once you have both app IPs
-export TF_VAR_aks_ip=<aks-app-ip>
-export TF_VAR_eks_ip=<eks-app-ip>
-cd infra/cloudflare && terraform init && terraform apply && cd ../..
-
-# 6. Tear everything down right after recording.
+# 4. Tear everything down right after recording.
 python orchestrator/destroy.py
 ```
 
-`--aks-app-ip` / `--eks-app-ip` are the demo app's own LoadBalancer IPs
-(printed by `create.py`, or re-fetch with `kubectl get svc
-veeamon-tour-veeamon-tour -n veeamon-tour`) — not the K10 dashboard IPs.
+`create.py` finishes by printing everything you need: K10 dashboard URLs
+and login tokens for both clusters, the demo app's URL, the demo hostname
+(if configured) and the two kubeconfig paths. `failover_demo.py` looks both
+app addresses up from the clusters itself; pass `--aks-url` / `--eks-url`
+only to override them.
 
 ## Repository layout
 
 ```
-infra/azure/         AKS cluster + Azure Storage account/container
-infra/aws/           VPC + EKS cluster + EBS CSI driver addon
-infra/kasten-azure/  Kasten K10 install on AKS + snapshot class
-infra/kasten-aws/    Kasten K10 install on EKS + snapshotter CRDs + StorageClass
-infra/cloudflare/    Optional: DNS load balancer failing over AKS -> EKS
+infra/azure/         Terraform: AKS cluster + Azure Storage account/container
+infra/aws/           Terraform: VPC + EKS cluster + EBS CSI and snapshot-controller add-ons
+k8s/                 Applied inside the clusters (not Terraform):
+  kasten-values.yaml   Shared Helm values for K10 on both clusters
+  aks/, eks/           StorageClass / VolumeSnapshotClass manifests per cluster
 app/veeamon-tour/    Flask frontend + self-authored MariaDB StatefulSet (the demo app)
 orchestrator/        Python scripts that sequence all of the above
-  cloud.py             Azure/AWS SDK helpers (kubeconfig writing, Terraform wrappers)
-  k10_client.py        K10 CRD helpers (Policy/Profile/TransformSet/RunAction/RestoreAction)
-  create.py            Provisions everything, deploys the app, runs the AKS backup+export
-  dashboard_tokens.py  Re-applies the K10 login fix / mints fresh tokens without a full re-run
+  cloud.py             Terraform wrappers, Azure/AWS SDK helpers (kubeconfigs, storage key)
+  cluster.py           In-cluster steps: kubectl apply, K10 Helm install, LB lookups, teardown cleanup
+  k10_client.py        K10 CRD helpers (Profile/Policy/TransformSet/RunAction, receive string)
+  demo_dns.py          Optional Cloudflare DNS record for the demo hostname
+  create.py            Provisions everything through to the import on EKS
+  dashboard_tokens.py  Mints fresh dashboard login tokens without a full re-run
   failover_demo.py     Simulates an AKS failure, waits for your manual EKS restore
-  destroy.py           Tears down everything create.py built, in reverse order
+  destroy.py           Tears down everything create.py built
 ```
 
 ## Configuration reference
@@ -128,124 +121,127 @@ Everything in `.env` (copy from `.env.example`):
 | `AZURE_SUBSCRIPTION_ID` | Yes | Default for `create.py`/`destroy.py --subscription-id` |
 | `AWS_REGION` | Yes | Default for `--aws-region` (default `ap-southeast-2`) |
 | `VEEAMON_IMAGE` | Yes | Registry path for the image built in step 1 |
-| `EXPOSE_K10_DASHBOARD` | No | `true` puts a real LoadBalancer in front of each K10 dashboard instead of `kubectl port-forward`. Defaults `false` — see [Design notes](#design-notes) for the tradeoff. |
+| `K10_EULA_COMPANY` / `K10_EULA_EMAIL` | Yes | Accepting Kasten's EULA — the K10 chart won't install without them. Kept out of git on purpose. |
+| `EXPOSE_K10_DASHBOARD` | No | `true` puts a real LoadBalancer in front of each K10 dashboard instead of `kubectl port-forward`. Defaults `false` — see [Design notes](#design-notes). |
 | `MARIADB_ROOT_PASSWORD` / `MARIADB_APP_PASSWORD` | No | Leave blank to auto-generate (stored only in the in-cluster `veeamon-tour-mariadb` Secret, never written to disk) |
-| `CLOUDFLARE_API_TOKEN`, `TF_VAR_account_id`, `TF_VAR_zone_id`, `TF_VAR_hostname` | Only for `infra/cloudflare` | DNS failover add-on config |
+| `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ZONE_ID`, `DEMO_HOSTNAME` | No | The [demo hostname](#optional-one-demo-hostname); skipped if any is blank |
+| `CLOUDFLARE_PROXIED` | No | `false` for a DNS-only record (default proxied) |
 
 Not in `.env`:
 - Azure/AWS credentials — come from `az login` and your AWS credential
   chain, never from a file in this repo.
-- `TF_VAR_aks_ip` / `TF_VAR_eks_ip` — the demo app doesn't have a
-  LoadBalancer IP until after `create.py` runs, so export these by hand
-  right before applying `infra/cloudflare` (step 5 in
-  [Quick start](#quick-start)).
-- Node size/count, Kubernetes version, Azure region, K10 chart version —
-  each has a sensible default in its own module's `variables.tf`
-  (`infra/azure`, `infra/aws`, `infra/kasten-azure`, `infra/kasten-aws`) or
-  the app's `chart/values.yaml`. Override with Terraform's `-var` / a
-  gitignored `terraform.tfvars`, or Helm's `--set`, rather than adding a new
-  `.env` field — these describe the infrastructure's shape, not how you
-  personally want to interact with a given run.
+- Node size/count, Kubernetes version, Azure region — each has a default in
+  `infra/azure` or `infra/aws`'s `variables.tf`. Override with Terraform's
+  `-var` / a gitignored `terraform.tfvars`.
+- The K10 chart version — `K10_CHART_VERSION` in `orchestrator/cluster.py`,
+  the one place it's set.
 
 ## Accessing the K10 dashboards
 
-K10's `auth.tokenAuth.enabled=true` (set in both `infra/kasten-azure` and
-`infra/kasten-aws`) means the dashboard accepts a Kubernetes ServiceAccount
-bearer token and delegates to normal RBAC — no separate K10 credential
-exists. `create.py` creates that ServiceAccount (`k10-dashboard-admin`,
-bound to `cluster-admin`) and mints a 24h token on both clusters
-automatically, printing both at the end of the run.
+K10's token auth (`auth.tokenAuth.enabled` in `k8s/kasten-values.yaml`)
+means the dashboard accepts a Kubernetes ServiceAccount bearer token and
+delegates to normal RBAC — no separate K10 credential exists. `create.py`
+creates that ServiceAccount (`k10-dashboard-admin`) and mints a 24h token on
+both clusters, printing both at the end of the run.
 
-Tokens expire after 24h. To get fresh ones without re-running the whole
-provisioning flow:
+The ServiceAccount's permissions come from the K10 chart itself: it's listed
+under `auth.k10AdminUsers`, so the chart binds it to K10's own `k10-admin`
+and `k10-mc-admin` ClusterRoles and the `k10-ns-admin` Role — Kasten's
+documented admin permissions, not `cluster-admin`.
+
+Tokens expire after 24h. To get fresh ones without re-running everything:
 
 ```bash
-python orchestrator/dashboard_tokens.py --expose-dashboard  # omit the flag if you're using port-forward
+python orchestrator/dashboard_tokens.py
 ```
 
-Paste the token into the dashboard's login field — not the URL bar.
+Paste the token into the dashboard's login field — not the URL bar. With
+port-forward (the default), start the forward first:
+`kubectl --kubeconfig .kubeconfigs/aks.yaml port-forward -n kasten-io svc/gateway 8080:80`
+(and `8081` for EKS).
 
 ## Cross-cluster import
 
-`orchestrator/k10_client.py` drives K10 through its Kubernetes CRDs
-(`Policy`, `Profile`, `TransformSet`, `RunAction`, `RestoreAction`), not the
-dashboard's internal HTTP API. `create.py` automates everything up to the
-point of import — the AKS backup+export policy, running it, and the EKS
-storage-class transform — then stops, because K10's cross-cluster pairing
-value (`receiveString`) is a cryptographic envelope generated on the export
-side with no CRD field or API call that exposes it independently. It's
-only available via the dashboard's **"Show import details"** action, so
-that one step has to be done by hand:
+Pairing an import on EKS with the export on AKS needs the export's
+`receiveString` — a cryptographic envelope K10 generates on the export side.
+You can't invent one: an arbitrary value fails on import with `cipher:
+message authentication failed`. `create.py` reads the real one back after the
+AKS policy has run (`K10Client.get_receive_string`): first from the Policy's
+export action, where the policy controller writes it, then from the newest
+`ExportAction` in the app namespace, which is where
+[Kasten's API docs](https://docs.kasten.io/latest/api/actions.html) document
+it. It then creates the import policy on EKS and runs it once, so a restore
+point is waiting there before you start recording.
 
-1. On the **AKS** dashboard: open the `veeamon-tour-backup` policy's export
-   action, click **Show import details**.
-2. On the **EKS** dashboard: create an Import Policy against the
-   `azureblob` profile, paste that import configuration in, apply the
-   `azure-to-ebs-storage-class` transform, and run it once.
+This path is new in this version and hasn't been exercised on a live cluster
+yet. If `get_receive_string` times out, the manual fallback still works:
+open the `veeamon-tour-backup` policy's export action in the AKS dashboard,
+click **Show import details**, and create the import policy on EKS from
+that.
 
-Once the Import Policy exists with the real value, everything else — the
-transform, the restore, `failover_demo.py`'s polling — works as described
-in [Quick start](#quick-start).
+## Optional: one demo hostname
+
+Fill in the three Cloudflare fields in `.env` and the scripts manage a single
+DNS record for you: `create.py` points it at the AKS app, `failover_demo.py`
+points it at EKS once the restored app there matches the pre-failure count,
+and `destroy.py` removes it. Plain DNS records are free on every Cloudflare
+plan — this replaced an earlier Cloudflare Load Balancer setup that cost
+$5/month whether or not the demo was running.
+
+The record is proxied (orange cloud) by default, so the switch takes effect
+at Cloudflare's edge immediately rather than waiting on DNS caches. The app
+only serves plain HTTP, so if your zone forces HTTPS to origins, set
+`CLOUDFLARE_PROXIED=false` (a DNS-only record with a 60s TTL) or browse to
+`http://` explicitly.
 
 ## Cost
 
-USD, `ap-southeast-2` / `Australia East` list pricing as of this writing —
+USD, `ap-southeast-2` / `Australia East` list pricing as of December 2026 —
 **not** pulled from a live pricing API, so treat these as rough. Check the
 [Azure](https://azure.microsoft.com/en-us/pricing/calculator/) /
-[AWS](https://calculator.aws/) calculators for anything precise; prices
-drift by region and over time.
+[AWS](https://calculator.aws/) calculators for anything precise.
 
-**Azure** (`infra/azure`, `infra/kasten-azure`)
+**Azure** (`infra/azure`)
 
 | Resource | Approx. cost while running |
 |---|---|
 | AKS control plane | $0/hr (Free tier) |
-| 2x `Standard_B2ms` nodes | ~$0.16–0.20/hr |
+| 2x `Standard_D2as_v5` nodes | ~$0.22/hr ($0.108 each) |
 | Storage account + blob container | ~$0.01/hr or less |
-| MariaDB PVC (1Gi Azure Disk) | <$0.01/hr |
+| App LoadBalancer + public IP | ~$0.03/hr |
 | `gateway-ext` LoadBalancer (only if `EXPOSE_K10_DASHBOARD=true`) | ~$0.025/hr |
-| Resource group, K10 release, Policies/Profiles/StorageClasses | $0 |
 
-**AWS** (`infra/aws`, `infra/kasten-aws`)
+**AWS** (`infra/aws`)
 
 | Resource | Approx. cost while running |
 |---|---|
 | EKS control plane | $0.10/hr flat |
-| 2x `t3.large` nodes | ~$0.16–0.20/hr |
-| 1x NAT Gateway | ~$0.045/hr + negligible data processing |
-| EBS root volumes (2x ~20GB gp3) | ~$0.005/hr |
-| MariaDB PVC (1Gi EBS, post-restore) | <$0.01/hr |
-| `gateway-ext` LoadBalancer (only if `EXPOSE_K10_DASHBOARD=true`) | ~$0.025/hr + negligible data transfer |
-| VPC, IAM, EKS addons, K10 release, snapshot-controller, Policies/Profiles/StorageClasses | $0 |
+| 2x `t3.large` nodes | ~$0.21/hr |
+| 1x NAT Gateway + its public IP | ~$0.064/hr + $0.059/GB processed |
+| EBS: node root volumes + K10's PVCs (~70Gi) | ~$0.015/hr |
+| App LoadBalancer (after the restore) | ~$0.03/hr |
+| `gateway-ext` LoadBalancer (only if `EXPOSE_K10_DASHBOARD=true`) | ~$0.025/hr |
 
-**Rough total while both clusters are up: ~$0.45–0.60/hr**, or
-~$0.50–0.65/hr with both dashboard LoadBalancers enabled.
-
-**Not included above:** `infra/cloudflare` needs Cloudflare's **Load
-Balancing add-on — $5/month recurring**, not per-hour, and not prorated
-down when you tear the rest of this down (2 endpoints included, 500K free
-queries/month, $0.50/500K after). It's cosmetic on top of the actual DR
-story — `failover_demo.py` already proves the backup/restore mechanics by
-hitting AKS/EKS IPs directly — so skip it unless you specifically want one
-DNS name that flips automatically for the recording. It's not part of the
-default `create.py` run either way.
+**Rough total while both clusters are up: ~$0.65/hr** (~$0.70/hr with both
+dashboard LoadBalancers). The demo hostname costs nothing.
 
 ## Lifecycle
 
 This is sized for "spin up, record a demo, spin down," not a long-running
 environment — nothing here auto-expires.
 
-- Node pools default to small, burstable SKUs (2 nodes each) — enough for
-  K10 + the app + MariaDB, not tuned beyond that.
-- Destroy right after recording: `python orchestrator/destroy.py`.
+- Node pools are small (2 nodes each) — enough for K10 + the app + MariaDB,
+  not tuned beyond that.
+- Destroy right after recording: `python orchestrator/destroy.py`. Before
+  touching Terraform it deletes the app and uninstalls K10 on EKS and waits
+  for AWS to release their load balancers and EBS volumes — deleting the
+  cluster alone would orphan them, and an orphaned load balancer blocks the
+  VPC delete. (AKS needs no equivalent step: those live in the cluster's own
+  `MC_` resource group, which Azure deletes with it.)
 - To preview a teardown without applying it, run `terraform plan -destroy`
-  in any `infra/*` directory.
-- `destroy.py --skip-cloudflare` if `infra/cloudflare` was never applied
-  (otherwise it'll try to destroy a module with no state, harmlessly, but
-  it's an extra `terraform init` for nothing).
+  in `infra/azure` or `infra/aws`.
 - After destroying, `.kubeconfigs/*.yaml` and every `infra/*/terraform.tfstate*`
-  are stale/empty — safe to delete; `create.py` regenerates them from
-  scratch on the next run.
+  are stale/empty — safe to delete; `create.py` regenerates them.
 
 Not sure whether an environment from an earlier run is still up? Check for
 live Terraform state before running anything:
@@ -257,64 +253,81 @@ cd ../aws && terraform output          # same for EKS
 
 If both return real output, the clusters already exist — `create.py` is
 safe to run again regardless, since every step is idempotent (Terraform
-no-ops on unchanged infra, Helm upgrades in place, K10 policies get patched
-not duplicated). The one exception is
-[cross-cluster import](#cross-cluster-import): that's always a manual
-dashboard step, so re-running `create.py` won't tell you whether it's
-already been done.
+no-ops on unchanged infra, Helm upgrades in place, K10 policies are patched
+in place with K10's generated pairing values preserved).
+
+## Version pins and the HashiCorp incident
+
+On 5 December 2026 HashiCorp's CI systems were breached
+([HCSEC-2026-64](https://discuss.hashicorp.com/t/hcsec-2026-64-security-update-regarding-hashicorp-ci-systems/78844)).
+HashiCorp has found no tampered releases, but until it finishes rotating
+credentials it asks users to pin providers with lock files and avoid
+automated upgrades. This repo does that:
+
+- Every Terraform provider is pinned to an exact version released before
+  5 December, including the `tls`/`time`/`cloudinit`/`null` providers the EKS
+  module would otherwise float to the newest release (`>=` constraints).
+  Modules are pinned to exact versions too.
+- `infra/*/.terraform.lock.hcl` are committed. Their checksums were checked
+  against the signed `SHA256SUMS` on releases.hashicorp.com **and** against
+  lock files that unrelated public projects committed before 5 December — so
+  they describe the pre-breach releases, independently of HashiCorp's own
+  assurances. `terraform init` refuses any package that doesn't match.
+- The orchestrator only ever runs plain `terraform init`, never `-upgrade`.
+
+Don't run `terraform init -upgrade` or upgrade the Terraform CLI itself until
+HashiCorp closes the incident. When it does, bump one provider at a time and
+review the lock file diff.
 
 ## Design notes
 
 Decisions and bugs worth knowing about if you're modifying this repo:
 
-- **K10 dashboard login was silently broken over plain HTTP.** K10 defaults
-  `auth.secureCookies` to `true`, marking its session cookie `Secure`.
-  Nothing here terminates TLS in front of K10 (port-forward and the
-  optional `gateway-ext` LoadBalancer are both plain HTTP), so browsers
-  dropped that cookie right after a successful login and bounced back to
-  the sign-in screen — even though the bearer token itself authenticated
-  fine (confirmed via a raw `TokenReview` and direct API calls). Both
-  `infra/kasten-azure/main.tf` and `infra/kasten-aws/main.tf` now set
-  `auth.secureCookies=false`; confirmed end to end in a real browser
-  (login persists across a full page reload) on both clusters.
-- **`receiveString` is not a shared passphrase.** It looked from the K10
-  CRD schema like something you could generate yourself and set
-  identically on both sides. It isn't — an arbitrary string on the import
-  side fails with `cipher: message authentication failed`. It's a
-  cryptographic envelope K10 generates on the export side; the
-  auto-created `<policy>-<hash>-migration-token` Secret is a different
-  thing (a per-export data-encryption key, not the pairing token). There's
-  no CRD field or API call that exposes the real value outside the
-  dashboard's "Show import details" action, which is why that step is
-  manual — see [Cross-cluster import](#cross-cluster-import).
+- **Terraform stops at the cluster boundary.** Terraform builds the cloud
+  resources; everything inside the clusters goes on with `kubectl apply` and
+  `helm upgrade --install` from `orchestrator/cluster.py`. An earlier version
+  installed K10 through Terraform's helm/kubernetes providers, which forced a
+  workaround: `kubernetes_manifest` validates custom resources against the
+  live CRD schema at *plan* time, so K10's Profile and the snapshot classes
+  couldn't be planned in the same apply that installed their CRDs, and were
+  created from Python instead. The Kubernetes provider's own docs recommend
+  keeping cluster and in-cluster resources in separate applies; with no plan
+  phase for in-cluster objects, the problem doesn't arise.
+- **EKS gets snapshot support from the managed `snapshot-controller` add-on**
+  (AWS's recommended route, includes the CRDs), replacing the community
+  piraeus.io Helm chart. EKS also ships no StorageClass for the EBS CSI
+  driver, so `k8s/eks/storageclass.yaml` adds a default `ebs-gp3` — applied
+  before K10, whose own PVCs need it. AKS has both out of the box; it only
+  needs K10's annotation on its existing `csi-azuredisk-vsc`.
+- **K10 dashboard login over plain HTTP needs `auth.secureCookies: false`.**
+  K10 defaults it to `true`, marking the session cookie `Secure`; nothing
+  here terminates TLS in front of K10, so browsers dropped the cookie and a
+  valid token bounced straight back to the login screen.
 - **Why `EXPOSE_K10_DASHBOARD` defaults to `false`.** A `LoadBalancer`
-  Service puts K10's login page on the public internet; port-forward
-  tunnels through the Kubernetes API server, gated by whoever already has
-  your kubeconfig. For a cluster that exists for a few hours and only you
-  need to reach, port-forward is the safer default. Set it `true` if you
-  want both dashboards reachable without a foreground `kubectl
-  port-forward` process being a single point of failure mid-recording.
-- **EKS doesn't ship snapshot CRDs/CSI defaults the way AKS does** —
-  `infra/aws` installs the `piraeus.io` `snapshot-controller` chart and
-  sets a default `ebs-gp3` StorageClass explicitly; AKS gets both for free.
-- **Terraform's `kubernetes_manifest` validates CRD schemas at plan time**,
-  before anything in the *same* apply has run — so the K10 `Profile`/
-  `VolumeSnapshotClass` objects that depend on CRDs the same apply installs
-  can't go through that resource type. They're created directly via the
-  Kubernetes Python client in `orchestrator/k10_client.py` instead.
+  Service puts K10's login page on the public internet over plain HTTP;
+  port-forward tunnels through the Kubernetes API server, gated by whoever
+  already has your kubeconfig. Set it `true` if you want both dashboards
+  reachable without a foreground `kubectl port-forward` mid-recording.
+- **AKS nodes are `Standard_D2as_v5`, not B-series.** AKS doesn't support
+  B-series VMs for system node pools, and B-series v1 is retiring (November
+  2028; new subscriptions already can't deploy it). D2as_v5 is the same
+  2 vCPU / 8 GiB shape at about the same price, and meets the x86-64-v3 CPU
+  requirement Kasten added in 9.0.8.
 - **The demo app's MariaDB is a self-authored StatefulSet**, not a Bitnami
   chart dependency — Bitnami prunes old image tags on a schedule outside
-  this repo's control, which broke an earlier build.
+  this repo's control, which broke an earlier build. It's pinned to the
+  `11.8` LTS series so backup and restore sides can't pull different minors.
 - **Image pull policy is `Always`**, not `IfNotPresent` — this project
   rebuilds and pushes the same `:latest` tag repeatedly with no immutable
   digest, and a node that already cached an older `:latest` never re-pulled
   after a newer image was pushed (in one case, the wrong architecture).
-- **Version pins age out.** Kasten K10's version is pinned in
-  `orchestrator/create.py` (`K10_VERSION`) and moves roughly monthly — check
-  `helm search repo kasten/k10` before relying on it. Same for the AKS/EKS
-  Kubernetes version pins in `infra/azure`/`infra/aws`'s `variables.tf`;
-  both clouds retire standard support for old minor versions on their own
-  schedule.
+- **Version pins age out.** Kasten moves roughly monthly; before bumping
+  `K10_CHART_VERSION`, check its
+  [Kubernetes support matrix](https://docs.kasten.io/latest/operating/support.html)
+  against `kubernetes_version` in `infra/azure` and `infra/aws` — 9.0.2
+  only supported up to 1.34 while this repo ran 1.36. Both clouds retire
+  Kubernetes minors on their own schedule too (1.36: AKS June 2027, EKS
+  August 2027).
 - The demo app's data model is a live check-in counter + guestbook
   (`app/veeamon-tour/frontend/app.py`), seeded with placeholder city stops
-  — not a real tour schedule.
+  — not a real tour schedule. It runs under gunicorn in the container.

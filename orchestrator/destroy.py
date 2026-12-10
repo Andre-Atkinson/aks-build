@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Tear down everything create.py built, in reverse order.
+"""Tear down everything create.py built.
 
-Replaces destroy.ps1. Destroys Cloudflare LB (if built) -> Kasten K10 on
-both clusters -> EKS+VPC -> AKS+storage. Run with the same
---subscription-id/--aws-region you used for create.py so variable state
-matches.
+Order: demo DNS record (if configured) -> everything on EKS that owns an AWS
+resource Terraform doesn't track -> EKS + VPC -> AKS + storage. Run with the
+same --subscription-id/--aws-region you used for create.py.
 """
 
 import argparse
@@ -15,12 +14,15 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 import cloud
+import cluster
+import demo_dns
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(REPO_ROOT / ".env")
 
 INFRA = REPO_ROOT / "infra"
-KUBECONFIG_DIR = REPO_ROOT / ".kubeconfigs"
+EKS_KUBECONFIG = REPO_ROOT / ".kubeconfigs" / "eks.yaml"
+APP_NAMESPACE = "veeamon-tour"
 
 
 def main():
@@ -28,42 +30,42 @@ def main():
     parser.add_argument(
         "--subscription-id",
         default=os.environ.get("AZURE_SUBSCRIPTION_ID"),
-        required="AZURE_SUBSCRIPTION_ID" not in os.environ,
+        required=not os.environ.get("AZURE_SUBSCRIPTION_ID"),
     )
     parser.add_argument("--aws-region", default=os.environ.get("AWS_REGION", "ap-southeast-2"))
     parser.add_argument(
-        "--skip-cloudflare",
+        "--skip-eks-cleanup",
         action="store_true",
-        help="Set if infra/cloudflare was never applied",
+        help="Skip releasing EKS load balancers/volumes first (only if the EKS cluster is already gone)",
     )
     args = parser.parse_args()
 
-    if not args.skip_cloudflare:
-        print("==> Destroying Cloudflare load balancer")
-        cloud.terraform_destroy(str(INFRA / "cloudflare"))
+    if demo_dns.configured():
+        print(f"==> Removing DNS record {demo_dns.hostname()}")
+        demo_dns.delete()
 
-    # The Profile/Secret/VolumeSnapshotClass k10_client.py creates directly
-    # via the Kubernetes API (not Terraform - see infra/kasten-azure/main.tf)
-    # aren't tracked here, but don't need to be: they get destroyed with the
-    # cluster itself in the EKS/AKS teardown below.
-    print("==> Uninstalling Kasten K10 from EKS")
-    cloud.terraform_destroy(
-        str(INFRA / "kasten-aws"),
-        variables={"kube_config_path": str(KUBECONFIG_DIR / "eks.yaml")},
-    )
-    print("==> Uninstalling Kasten K10 from AKS")
-    cloud.terraform_destroy(
-        str(INFRA / "kasten-azure"),
-        variables={"kube_config_path": str(KUBECONFIG_DIR / "aks.yaml")},
-    )
+    # The restore puts the app - with its own LoadBalancer Service - onto EKS,
+    # and K10 itself owns PVCs (and gateway-ext, if exposed). Deleting the
+    # cluster doesn't remove the ELB or EBS volumes behind those; an orphaned
+    # ELB then blocks the VPC delete. See cluster.release_cloud_resources.
+    if not args.skip_eks_cleanup and EKS_KUBECONFIG.exists():
+        print("==> Releasing load balancers and volumes on EKS")
+        try:
+            cluster.release_cloud_resources(str(EKS_KUBECONFIG), [APP_NAMESPACE])
+        except cluster.LeftoverLoadBalancers as exc:
+            print(f"    {exc}\n    Not destroying the VPC - it would fail on these. Delete them, then re-run.")
+            return 1
+        except Exception as exc:  # cluster unreachable/already gone: nothing left to release
+            print(f"    Couldn't reach EKS ({type(exc).__name__}: {exc}) - assuming it's already gone.")
 
     print("==> Destroying EKS + VPC")
     cloud.terraform_destroy(str(INFRA / "aws"), variables={"region": args.aws_region})
 
+    # No in-cluster cleanup needed on AKS: its load balancers, public IPs and
+    # disks all live in the cluster's MC_ resource group, which Azure deletes
+    # along with the cluster.
     print("==> Destroying AKS + storage account")
-    cloud.terraform_destroy(
-        str(INFRA / "azure"), variables={"subscription_id": args.subscription_id}
-    )
+    cloud.terraform_destroy(str(INFRA / "azure"), variables={"subscription_id": args.subscription_id})
 
     print("\nDone. Double check the Azure and AWS consoles for anything left behind.")
 

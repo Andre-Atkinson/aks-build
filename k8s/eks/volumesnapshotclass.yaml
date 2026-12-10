@@ -1,0 +1,10 @@
+# Needs the VolumeSnapshot CRDs from the snapshot-controller EKS add-on
+# (infra/aws), which exist as soon as that Terraform apply finishes.
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: csi-ebs-vsc
+  annotations:
+    k10.kasten.io/is-snapshot-class: "true"
+driver: ebs.csi.aws.com
+deletionPolicy: Delete

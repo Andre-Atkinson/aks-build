@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Provision the AKS + EKS Kasten K10 DR demo end to end.
 
-Replaces create.ps1. Runs on macOS/Linux/Windows - no PowerShell, no Az
-module. Requires: terraform, helm, kubectl, an authenticated `az` session
-(`az login`) and AWS credentials (`aws configure` / SSO / env vars) available
-to the SDKs used in cloud.py, and Python deps from requirements.txt.
+Terraform (infra/) builds the cloud resources; everything inside the clusters
+goes on with helm, kubectl and the Kubernetes API (see cluster.py for why).
+Requires terraform, helm, kubectl, the aws CLI, an authenticated `az` session
+(`az login`), AWS credentials (`aws configure` / SSO / env vars), and the
+Python deps from requirements.txt.
 
 This provisions real, billed cloud resources. Nothing here runs
 automatically - you invoke it yourself, and destroy.py is the teardown path.
@@ -12,13 +13,14 @@ automatically - you invoke it yourself, and destroy.py is the teardown path.
 
 import argparse
 import os
-import subprocess
 import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 import cloud
+import cluster
+import demo_dns
 from k10_client import K10Client
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -28,42 +30,40 @@ INFRA = REPO_ROOT / "infra"
 KUBECONFIG_DIR = REPO_ROOT / ".kubeconfigs"
 
 APP_NAMESPACE = "veeamon-tour"
-K10_VERSION = "9.0.2"  # verify against `helm search repo kasten/k10` before relying on this
+APP_SERVICE = "veeamon-tour-veeamon-tour"
+PROFILE = "azureblob"
+BACKUP_POLICY = "veeamon-tour-backup"
+IMPORT_POLICY = "veeamon-tour-import"
+TRANSFORM_SET = "azure-to-ebs-storage-class"
 
 
-def helm(*args, kubeconfig: str):
-    env = {**os.environ, "KUBECONFIG": kubeconfig}
-    subprocess.run(["helm", *args], check=True, env=env)
+def env_flag(name: str) -> bool:
+    return os.environ.get(name, "").lower() in ("1", "true", "yes")
+
+
+def required_env(parser: argparse.ArgumentParser, flag: str, env: str, help_text: str) -> None:
+    parser.add_argument(flag, default=os.environ.get(env), required=not os.environ.get(env), help=help_text)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--subscription-id",
-        default=os.environ.get("AZURE_SUBSCRIPTION_ID"),
-        required="AZURE_SUBSCRIPTION_ID" not in os.environ,
-        help="Azure subscription ID (or set AZURE_SUBSCRIPTION_ID in .env)",
-    )
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    required_env(parser, "--subscription-id", "AZURE_SUBSCRIPTION_ID", "Azure subscription ID (or AZURE_SUBSCRIPTION_ID in .env)")
     parser.add_argument("--aws-region", default=os.environ.get("AWS_REGION", "ap-southeast-2"))
-    parser.add_argument(
-        "--image",
-        default=os.environ.get("VEEAMON_IMAGE"),
-        required="VEEAMON_IMAGE" not in os.environ,
-        help="Registry path for the veeamon-tour frontend image (or set VEEAMON_IMAGE in .env)",
-    )
+    required_env(parser, "--image", "VEEAMON_IMAGE", "Registry path for the veeamon-tour frontend image (or VEEAMON_IMAGE in .env)")
+    required_env(parser, "--eula-company", "K10_EULA_COMPANY", "Company name for accepting the Kasten EULA (or K10_EULA_COMPANY in .env)")
+    required_env(parser, "--eula-email", "K10_EULA_EMAIL", "Email for accepting the Kasten EULA (or K10_EULA_EMAIL in .env)")
     parser.add_argument(
         "--expose-dashboard",
         action="store_true",
-        default=os.environ.get("EXPOSE_K10_DASHBOARD", "").lower() in ("1", "true", "yes"),
+        default=env_flag("EXPOSE_K10_DASHBOARD"),
         help="Put a LoadBalancer Service (gateway-ext) in front of each K10 dashboard "
-        "instead of requiring kubectl port-forward. Costs ~$0.05/hr combined "
-        "(Azure Standard LB + AWS Classic LB) - or set EXPOSE_K10_DASHBOARD=true in .env.",
+        "instead of requiring kubectl port-forward - or set EXPOSE_K10_DASHBOARD=true in .env.",
     )
     args = parser.parse_args()
 
     KUBECONFIG_DIR.mkdir(exist_ok=True)
 
-    # --- Phase 1: infra -----------------------------------------------------
+    # --- Phase 1: cloud infrastructure (Terraform) --------------------------
     print("==> Provisioning AKS + Azure Blob storage")
     cloud.terraform_apply(str(INFRA / "azure"), variables={"subscription_id": args.subscription_id})
     azure_out = cloud.terraform_output(str(INFRA / "azure"))
@@ -85,62 +85,41 @@ def main():
         args.subscription_id, azure_out["resource_group_name"], azure_out["storage_account_name"]
     )
 
-    # --- Phase 2: Kasten K10 on both clusters -------------------------------
-    print("==> Installing Kasten K10 on AKS")
-    cloud.terraform_apply(
-        str(INFRA / "kasten-azure"),
-        variables={
-            "kube_config_path": aks_kubeconfig,
-            "k10_version": K10_VERSION,
-            "expose_dashboard": args.expose_dashboard,
-        },
-    )
-    print("==> Installing Kasten K10 on EKS")
-    cloud.terraform_apply(
-        str(INFRA / "kasten-aws"),
-        variables={
-            "kube_config_path": eks_kubeconfig,
-            "k10_version": K10_VERSION,
-            "expose_dashboard": args.expose_dashboard,
-        },
-    )
+    # --- Phase 2: cluster prerequisites + Kasten K10 on both clusters -------
+    # k8s/<cluster>/ first: on EKS, K10's own PVCs need the default ebs-gp3
+    # StorageClass to exist or the install never becomes ready.
+    for name, kubeconfig in (("aks", aks_kubeconfig), ("eks", eks_kubeconfig)):
+        print(f"==> {name.upper()}: applying k8s/{name}/ and installing Kasten K10 {cluster.K10_CHART_VERSION}")
+        cluster.apply_manifests(kubeconfig, name)
+        cluster.install_k10(
+            kubeconfig,
+            expose_dashboard=args.expose_dashboard,
+            eula_company=args.eula_company,
+            eula_email=args.eula_email,
+        )
 
-    aks_dashboard_url = "http://localhost:8080/k10/ (kubectl --kubeconfig .kubeconfigs/aks.yaml port-forward -n kasten-io svc/gateway 8080:80)"
-    eks_dashboard_url = "http://localhost:8081/k10/ (kubectl --kubeconfig .kubeconfigs/eks.yaml port-forward -n kasten-io svc/gateway 8081:80)"
-    if args.expose_dashboard:
-        print("==> Waiting for K10 dashboard LoadBalancer IPs")
-        aks_dashboard_url = f"http://{cloud.wait_for_loadbalancer_ip(aks_kubeconfig, 'kasten-io', 'gateway-ext')}/k10/"
-        eks_dashboard_url = f"http://{cloud.wait_for_loadbalancer_ip(eks_kubeconfig, 'kasten-io', 'gateway-ext')}/k10/"
-        print(f"    AKS dashboard: {aks_dashboard_url}")
-        print(f"    EKS dashboard: {eks_dashboard_url}")
-
-    # Profile/Secret (and, on EKS, the VolumeSnapshotClass) are created here
-    # via the Kubernetes API directly rather than Terraform's
-    # kubernetes_manifest - see infra/kasten-azure/main.tf's comment for why.
-    print("==> Creating the shared Azure Blob profile on both clusters")
     aks_k10 = K10Client(aks_kubeconfig)
-    aks_k10.create_profile_azure_blob(
-        "azureblob", azure_out["storage_account_name"], storage_key, azure_out["storage_container_name"]
-    )
     eks_k10 = K10Client(eks_kubeconfig)
-    eks_k10.create_profile_azure_blob(
-        "azureblob", azure_out["storage_account_name"], storage_key, azure_out["storage_container_name"]
-    )
-    eks_k10.create_ebs_volume_snapshot_class()
 
-    print("==> Creating dashboard login ServiceAccounts and minting tokens")
+    print("==> Creating the shared Azure Blob location profile on both clusters")
+    for k10 in (aks_k10, eks_k10):
+        k10.create_profile_azure_blob(
+            PROFILE, azure_out["storage_account_name"], storage_key, azure_out["storage_container_name"]
+        )
+
+    print("==> Creating the dashboard login ServiceAccount and minting tokens")
     aks_k10.ensure_dashboard_service_account()
     eks_k10.ensure_dashboard_service_account()
     aks_dashboard_token = aks_k10.create_dashboard_token()
     eks_dashboard_token = eks_k10.create_dashboard_token()
+    aks_dashboard_url = cluster.dashboard_url(aks_kubeconfig, ".kubeconfigs/aks.yaml", 8080)
+    eks_dashboard_url = cluster.dashboard_url(eks_kubeconfig, ".kubeconfigs/eks.yaml", 8081)
 
     # --- Phase 3: deploy the VeeamON Tour app onto AKS ----------------------
     print("==> Deploying VeeamON Tour app to AKS")
-    chart_dir = str(REPO_ROOT / "app" / "veeamon-tour" / "chart")
     image_repo, _, image_tag = args.image.partition(":")
     helm_args = [
-        "upgrade", "--install", "veeamon-tour",
-        chart_dir,
+        "upgrade", "--install", "veeamon-tour", str(REPO_ROOT / "app" / "veeamon-tour" / "chart"),
         "--namespace", APP_NAMESPACE, "--create-namespace",
         "--set", f"image.repository={image_repo}",
         "--set", f"image.tag={image_tag or 'latest'}",
@@ -151,66 +130,57 @@ def main():
         helm_args += ["--set", f"mariadb.auth.rootPassword={os.environ['MARIADB_ROOT_PASSWORD']}"]
     if os.environ.get("MARIADB_APP_PASSWORD"):
         helm_args += ["--set", f"mariadb.auth.password={os.environ['MARIADB_APP_PASSWORD']}"]
-    helm(*helm_args, kubeconfig=aks_kubeconfig)
+    cluster.helm(*helm_args, kubeconfig=aks_kubeconfig)
 
     print("==> Waiting for the VeeamON Tour app's LoadBalancer IP")
-    # service.type defaults to LoadBalancer (app/veeamon-tour/chart/values.yaml)
-    # unconditionally - unlike the K10 dashboards, this isn't gated behind
-    # --expose-dashboard since the app is the actual demo, not an admin tool.
-    webapp_url = f"http://{cloud.wait_for_loadbalancer_ip(aks_kubeconfig, APP_NAMESPACE, 'veeamon-tour-veeamon-tour')}"
+    aks_app_address = cluster.wait_for_loadbalancer(aks_kubeconfig, APP_NAMESPACE, APP_SERVICE)
+    webapp_url = f"http://{aks_app_address}"
 
-    # --- Phase 4: backup + export policy on AKS -----------------------------
+    demo_url = None
+    if demo_dns.configured():
+        print(f"==> Pointing {demo_dns.hostname()} at AKS ({aks_app_address})")
+        demo_dns.point_at(aks_app_address)
+        demo_url = f"http://{demo_dns.hostname()}"
+
+    # --- Phase 4: backup + export on AKS ------------------------------------
     print("==> Creating backup/export policy on AKS and running it once")
-    # Confirmed on a real run: receiveString isn't a shared passphrase you
-    # can invent - it's a cryptographic envelope K10 itself generates on the
-    # export side (decrypting an arbitrary string fails with "cipher: message
-    # authentication failed"). There's no CRD field or API call that
-    # produces the real value independently of the dashboard's "Show import
-    # details" action, so import setup is a manual step - see the printed
-    # instructions below.
-    aks_k10.create_backup_export_policy(
-        "veeamon-tour-backup", APP_NAMESPACE, "azureblob", "azureblob", receive_string=""
-    )
-    state, _ = aks_k10.run_policy("veeamon-tour-backup")
+    aks_k10.create_backup_export_policy(BACKUP_POLICY, APP_NAMESPACE, PROFILE, PROFILE)
+    state, _ = aks_k10.run_policy(BACKUP_POLICY)
     print(f"    backup+export policy run: {state}")
     if state != "Complete":
         print("    backup/export did not complete - check the K10 dashboard on AKS before continuing")
         return 1
+    receive_string = aks_k10.get_receive_string(BACKUP_POLICY, APP_NAMESPACE)
 
-    # --- Phase 5: storage-class transform on EKS (import itself is manual) --
-    print("==> Creating the storage-class transform on EKS")
-    # "managed-csi" (AKS's default StorageClass) is only used in the
-    # TransformSet's comment field - the actual JSON Patch is an
-    # unconditional replace on /spec/storageClassName, so an exact match
-    # isn't required for this to work correctly.
-    eks_k10.create_transform_set("azure-to-ebs-storage-class", "managed-csi", "ebs-gp3")
-
-    print(
-        f"\n==> Import setup on EKS needs one manual step:\n"
-        f"    1. Open the K10 dashboard on AKS ({aks_dashboard_url}),\n"
-        f"       find the veeamon-tour-backup policy's export action, and click 'Show import details'.\n"
-        f"    2. Open the K10 dashboard on EKS ({eks_dashboard_url}), create an Import\n"
-        f"       Policy against the 'azureblob' profile, paste that import configuration in,\n"
-        f"       and apply the 'azure-to-ebs-storage-class' transform.\n"
-        f"    3. Run the import once so a RestorePoint appears on EKS.\n"
-        f"    Then run orchestrator/failover_demo.py to simulate an AKS failure and\n"
-        f"    restore from that RestorePoint (you'll click Restore in the EKS dashboard)."
-    )
+    # --- Phase 5: import on EKS ---------------------------------------------
+    print("==> Creating the storage-class transform and import policy on EKS, then importing")
+    # "managed-csi" (AKS's default StorageClass) only appears in the
+    # TransformSet's comment - the JSON Patch is an unconditional replace on
+    # /spec/storageClassName.
+    eks_k10.create_transform_set(TRANSFORM_SET, "managed-csi", "ebs-gp3")
+    eks_k10.create_import_policy(IMPORT_POLICY, PROFILE, receive_string)
+    state, restore_point = eks_k10.run_policy(IMPORT_POLICY)
+    print(f"    import policy run: {state}")
+    if state != "Complete":
+        print("    import did not complete - check the K10 dashboard on EKS before continuing")
+        return 1
 
     print(
         f"\n{'=' * 72}\n"
         f"Demo is ready - everything you need is below.\n"
         f"{'=' * 72}\n"
-        f"\nK10 dashboard tokens (ServiceAccount k10-dashboard-admin, cluster-admin, 24h -\n"
-        f"paste into the login field, not the URL bar; re-run\n"
-        f"orchestrator/dashboard_tokens.py for a fresh one once these expire):\n"
+        f"\nK10 dashboard tokens (ServiceAccount k10-dashboard-admin, 24h - paste into the\n"
+        f"login field, not the URL bar; orchestrator/dashboard_tokens.py mints fresh ones):\n"
         f"  AKS token: {aks_dashboard_token}\n"
         f"  EKS token: {eks_dashboard_token}\n"
         f"\nK10 dashboard URLs:\n"
         f"  AKS: {aks_dashboard_url}\n"
         f"  EKS: {eks_dashboard_url}\n"
-        f"\nVeeamON Tour app URL:\n"
-        f"  {webapp_url}\n"
+        f"\nVeeamON Tour app: {webapp_url}\n"
+        + (f"Demo hostname:    {demo_url} (-> AKS until failover_demo.py flips it)\n" if demo_url else "")
+        + f"\nThe backup has been exported from AKS and imported into EKS"
+        f"{' (restore point ' + restore_point['name'] + ')' if restore_point else ''}.\n"
+        f"Next, to record the failover: python orchestrator/failover_demo.py\n"
         f"\nKubeconfigs:\n"
         f"  AKS: {aks_kubeconfig}\n"
         f"  EKS: {eks_kubeconfig}\n"
